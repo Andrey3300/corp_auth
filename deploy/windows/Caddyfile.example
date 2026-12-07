@@ -1,0 +1,58 @@
+# Copy this file to Caddyfile and follow WINDOWS_PUBLIC.md before starting.
+# The placeholder domain and password hash below are intentionally unusable.
+{
+	# No public or local Caddy administration API; restart to apply changes.
+	admin off
+	persist_config off
+
+	# No HTTP request or error logs: OAuth callback URLs, Referer and cookies
+	# can otherwise appear in error logs even when access logging is disabled.
+	# Keep non-HTTP logs for certificate/startup diagnostics and remove any
+	# structured request field from those logs as defense in depth.
+	log {
+		output stderr
+		format filter {
+			request delete
+		}
+		exclude http
+	}
+
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 30s
+			idle 2m
+		}
+		max_header_size 16KB
+		# TCP ports 80 and 443 are sufficient; HTTP/3/UDP is not enabled.
+		protocols h1 h2
+	}
+}
+
+# Replace with ONE real DNS name, without https:// or a trailing slash.
+korpus.example.invalid {
+	# Retain the backend's CSP and add a separate frame-ancestors policy.
+	header {
+		+Content-Security-Policy "frame-ancestors 'none'"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		X-Content-Type-Options "nosniff"
+		defer
+	}
+
+	# Replace the invalid placeholder with a bcrypt hash from caddy hash-password.
+	# Use unique, long random credentials per tester, not an EVE password.
+	basic_auth {
+		tester REPLACE_WITH_BCRYPT_HASH
+	}
+
+	request_body {
+		max_size 256KB
+	}
+
+	# Only Caddy is public. Uvicorn must listen on 127.0.0.1:8000, one worker.
+	reverse_proxy 127.0.0.1:8000 {
+		header_up -Authorization
+		header_up -Referer
+	}
+}

@@ -3,6 +3,9 @@
 .env.*
 !.env.example
 data/
+# Windows public deployment: local hashes/configuration and downloaded executable.
+deploy/windows/Caddyfile
+deploy/windows/caddy.exe
 *.sqlite
 *.sqlite3
 *.db
