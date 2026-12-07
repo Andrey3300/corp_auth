@@ -1,0 +1,21 @@
+# Secrets and local runtime data
+.env
+.env.*
+!.env.example
+data/
+*.sqlite
+*.sqlite3
+*.db
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+
+# Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+.DS_Store

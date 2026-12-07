@@ -1,0 +1,24 @@
+services:
+  korpus:
+    build: .
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      APP_MODE: ${APP_MODE:-demo}
+      APP_SESSION_SECRET: ${APP_SESSION_SECRET:-}
+      EVE_TOKEN_KEY: ${EVE_TOKEN_KEY:-}
+      EVE_CLIENT_ID: ${EVE_CLIENT_ID:-}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      EVE_REDIRECT_URI: ${EVE_REDIRECT_URI:-}
+      SUPERADMIN_CHARACTER_ID: ${SUPERADMIN_CHARACTER_ID:-}
+      SUPERADMIN_TOTP_SECRET: ${SUPERADMIN_TOTP_SECRET:-}
+      ESI_USER_AGENT: "${ESI_USER_AGENT:-Korpus-EVE/0.1 (contact: configure ESI_USER_AGENT)}"
+      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
+      DISCORD_CHANNEL_ID: ${DISCORD_CHANNEL_ID:-}
+      DISABLE_WORKER: ${DISABLE_WORKER:-0}
+      ALLOW_INSECURE_LOCAL: ${ALLOW_INSECURE_LOCAL:-0}
+    volumes:
+      - korpus-data:/app/data
+    restart: unless-stopped
+volumes:
+  korpus-data:

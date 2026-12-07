@@ -1,0 +1,1 @@
+"""EVE Corporation Platform backend."""
