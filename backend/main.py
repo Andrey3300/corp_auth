@@ -165,7 +165,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 request.scope['query_string'] = b''
         response.headers['X-Content-Type-Options'] = 'nosniff'
         response.headers['Referrer-Policy'] = 'no-referrer'
-        response.headers['Content-Security-Policy'] = "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; img-src 'self' data:"
+        csp = "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; img-src 'self' data:"
+        if not settings.demo:
+            # Live can also be exposed through a tunnel without the Caddy proxy.
+            # Keep demo embeddable for local previews, but never frame live pages.
+            csp += "; frame-ancestors 'none'"
+            response.headers['X-Frame-Options'] = 'DENY'
+        response.headers['Content-Security-Policy'] = csp
         response.headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=()'
         if settings.secure_cookie:
             response.headers['Strict-Transport-Security'] = 'max-age=31536000'

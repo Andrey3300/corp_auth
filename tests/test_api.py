@@ -90,6 +90,17 @@ def test_demo_refresh_does_not_archive_current_contracts(admin):
     assert all(not c['_archived'] for c in contracts)
 
 
+def test_live_rejects_framing_even_without_caddy_but_demo_can_be_previewed(demo_app, live_app):
+    with TestClient(live_app) as live:
+        response = live.get('/api/health')
+        assert "frame-ancestors 'none'" in response.headers['content-security-policy']
+        assert response.headers['x-frame-options'] == 'DENY'
+    with TestClient(demo_app) as demo_client:
+        response = demo_client.get('/api/health')
+        assert 'frame-ancestors' not in response.headers['content-security-policy']
+        assert 'x-frame-options' not in response.headers
+
+
 def test_unknown_api_never_falls_back_to_index(admin):
     assert admin.get('/api').status_code == 404
     assert admin.get('/api/does-not-exist').status_code == 404
