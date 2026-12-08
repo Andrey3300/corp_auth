@@ -14,6 +14,7 @@ import httpx
 import jwt
 from cryptography.fernet import Fernet
 
+from .cache import cache_deadline
 from .config import Settings
 from .constants import ESI_COMPATIBILITY_DATE
 from .db import Database, audit, dump
@@ -46,11 +47,20 @@ _ESI_GET_PATTERNS = tuple(re.compile(pattern) for pattern in (
 
 
 class ExternalError(Exception):
-    def __init__(self, message: str, *, status: int = 0, retry_after: int = 0):
+    def __init__(self, message: str, *, status: int = 0, retry_after: int = 0,
+                 http_status: int | None = None, cache_until: int = 0,
+                 successful_response: bool = False):
         super().__init__(message)
         self.message = message
+        # status can also be an application-level classification; http_status is
+        # populated only when an external service actually returned that code.
         self.status = status
         self.retry_after = retry_after
+        self.http_status = http_status
+        # Earliest safe retry after any successfully received, cached pages.
+        self.cache_until = cache_until
+        # Even malformed 2xx bodies may have populated the upstream cache.
+        self.successful_response = successful_response
 
 
 class OwnerMismatch(ExternalError):
@@ -69,15 +79,20 @@ def request_json(method: str, url: str, *, headers=None, params=None, data=None,
             wait = max(60, min(int(response.headers.get('Retry-After', response.headers.get('X-Esi-Error-Limit-Reset', '60'))), 86400))
         except ValueError:
             wait = 300
-        raise ExternalError('Сервис EVE ограничил частоту запросов. Повторим позже.', status=429, retry_after=wait)
+        raise ExternalError('Сервис EVE ограничил частоту запросов. Повторим позже.', status=429,
+                            retry_after=wait, http_status=response.status_code)
     if response.status_code in (401, 403):
-        raise ExternalError('Нет доступа: проверьте авторизацию, scope и игровую роль персонажа.', status=response.status_code)
+        raise ExternalError('Нет доступа: проверьте авторизацию, scope и игровую роль персонажа.',
+                            status=response.status_code, http_status=response.status_code)
     if response.status_code >= 400 or response.status_code < 200 or response.status_code >= 300:
-        raise ExternalError('Сервис EVE вернул ошибку. Данные не обновлены.', status=response.status_code)
+        raise ExternalError('Сервис EVE вернул ошибку. Данные не обновлены.',
+                            status=response.status_code, http_status=response.status_code)
     try:
         return response.json(), response.headers
     except ValueError as exc:
-        raise ExternalError('Некорректный ответ сервиса EVE. Данные не обновлены.') from exc
+        raise ExternalError('Некорректный ответ сервиса EVE. Данные не обновлены.',
+                            http_status=response.status_code, cache_until=cache_deadline(response.headers),
+                            successful_response=True) from exc
 
 
 def authorization_url(settings: Settings, db: Database, purpose: str, user_id: str | None,
@@ -253,7 +268,8 @@ def refresh_source(settings: Settings, db: Database, character_id: int, required
                     conn.execute("UPDATE sources SET state='reauthorize',last_error=? WHERE character_id=?",
                                  ('Обновление токена отклонено; повторите авторизацию.', character_id))
                 # Try the next candidate, rather than treating a revoked source as a global outage.
-                raise ExternalError('Источник нужно авторизовать заново.', status=401) from exc
+                raise ExternalError('Источник нужно авторизовать заново.', status=401,
+                                    http_status=exc.http_status) from exc
             raise
         if not isinstance(result, dict):
             raise ExternalError('Не удалось обновить авторизацию персонажа.')

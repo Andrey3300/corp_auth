@@ -92,6 +92,10 @@ CREATE TABLE IF NOT EXISTS sync_states (
     source_character_id INTEGER,
     complete INTEGER NOT NULL DEFAULT 0,
     revision INTEGER NOT NULL DEFAULT 0,
+    -- Number in the last accepted snapshot; NULL for pre-migration history.
+    last_snapshot_count INTEGER,
+    -- After a partial cached attempt, resume with a different source if possible.
+    retry_source_after INTEGER,
     PRIMARY KEY (corporation_id, module)
 );
 CREATE TABLE IF NOT EXISTS records (
@@ -164,6 +168,12 @@ class Database:
             # Never populate legacy rows from an unverified subsequent login.
             if 'owner_hash' not in {row['name'] for row in conn.execute('PRAGMA table_info(characters)')}:
                 conn.execute('ALTER TABLE characters ADD COLUMN owner_hash TEXT')
+            sync_columns = {row['name'] for row in conn.execute('PRAGMA table_info(sync_states)')}
+            if 'last_snapshot_count' not in sync_columns:
+                # Do not infer the ESI count from previously retained archive rows.
+                conn.execute('ALTER TABLE sync_states ADD COLUMN last_snapshot_count INTEGER')
+            if 'retry_source_after' not in sync_columns:
+                conn.execute('ALTER TABLE sync_states ADD COLUMN retry_source_after INTEGER')
             conn.execute('PRAGMA journal_mode = WAL')
             conn.execute('DELETE FROM sessions WHERE expires_at < ?', (int(time.time()),))
             conn.execute('DELETE FROM oauth_flows WHERE expires_at < ?', (int(time.time()),))

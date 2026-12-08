@@ -95,7 +95,8 @@ def state_dict(row) -> dict | None:
         return None
     return {'module': row['module'], 'status': row['status'], 'last_success': row['last_success'],
             'next_allowed_at': row['next_allowed_at'], 'last_error': row['last_error'],
-            'source_character_id': row['source_character_id'], 'complete': bool(row['complete'])}
+            'source_character_id': row['source_character_id'], 'complete': bool(row['complete']),
+            'last_snapshot_count': row['last_snapshot_count']}
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -165,7 +166,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 request.scope['query_string'] = b''
         response.headers['X-Content-Type-Options'] = 'nosniff'
         response.headers['Referrer-Policy'] = 'no-referrer'
-        response.headers['Content-Security-Policy'] = "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; img-src 'self' data:"
+        csp = "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; img-src 'self' data:"
+        if not settings.demo:
+            # Live can also be exposed through a tunnel without the Caddy proxy.
+            # Keep demo embeddable for local previews, but never frame live pages.
+            csp += "; frame-ancestors 'none'"
+            response.headers['X-Frame-Options'] = 'DENY'
+        response.headers['Content-Security-Policy'] = csp
         response.headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=()'
         if settings.secure_cookie:
             response.headers['Strict-Transport-Security'] = 'max-age=31536000'
@@ -314,7 +321,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                  'ON CONFLICT(character_id) DO UPDATE SET corporation_id=excluded.corporation_id,refresh_token_encrypted=excluded.refresh_token_encrypted,'
                                  'scopes=excluded.scopes,state=excluded.state,last_error=NULL,updated_at=excluded.updated_at',
                                  (character_id, corp_id, encrypted, dump(claims['scopes']), 'ready', None, now))
-                    conn.execute('UPDATE sync_states SET next_allowed_at=0 WHERE corporation_id=? AND status IN (\'error\',\'no_source\')', (corp_id,))
+                    # A new source can unblock a missing-source state. Do not clear
+                    # error cooldowns: an earlier page may still be cached by ESI.
+                    conn.execute("UPDATE sync_states SET next_allowed_at=0 WHERE corporation_id=? AND status='no_source'", (corp_id,))
                     audit(conn, user_id, 'source.authorized', f'character={character_id}; corporation={corp_id}')
                     status = 'source'
             response = RedirectResponse('/?' + urlencode({'auth': status}), status_code=303)

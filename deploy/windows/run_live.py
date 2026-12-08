@@ -23,9 +23,21 @@ APP_ENV_KEYS = (
 )
 
 
+def port_number(value: str) -> int:
+    try:
+        port = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError('порт должен быть числом от 1 до 65535') from exc
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError('порт должен быть числом от 1 до 65535')
+    return port
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description='Start the HTTPS-backed Korpus live instance.')
     parser.add_argument('--check', action='store_true', help='Validate local settings without starting the server')
+    parser.add_argument('--port', type=port_number, default=3000,
+                        help='Loopback port for the backend (default: 3000; use 8000 for an older Caddy config)')
     args = parser.parse_args()
     if not (ROOT / '.env').is_file():
         print('Нет файла .env. Настройте его по WINDOWS_PUBLIC.md.', file=sys.stderr)
@@ -71,13 +83,13 @@ def main() -> int:
         return 1
 
     if args.check:
-        print('Настройки live/HTTPS прошли проверку. DNS, сертификат, CCP SSO и ESI этой командой не проверяются.')
+        print('Настройки live/HTTPS прошли проверку. Порт, туннель, DNS, сертификат, CCP SSO и ESI этой командой не проверяются.')
         return 0
 
     os.chdir(ROOT)
-    print('Запуск live-приложения только на 127.0.0.1:8000; для доступа нужен HTTPS-прокси.', flush=True)
+    print(f'Запуск live-приложения только на 127.0.0.1:{args.port}; для доступа нужен HTTPS-прокси.', flush=True)
     import uvicorn
-    uvicorn.run('backend.main:app', host='127.0.0.1', port=8000, workers=1, access_log=False)
+    uvicorn.run('backend.main:app', host='127.0.0.1', port=args.port, workers=1, access_log=False)
     return 0
 
 

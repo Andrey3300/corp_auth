@@ -9,6 +9,7 @@ import time
 from email.utils import parsedate_to_datetime
 from typing import Any
 
+from .cache import cache_deadline
 from .config import Settings
 from .constants import MODULE_SCOPES, MODULE_TTL
 from .db import Database, dump
@@ -34,7 +35,7 @@ def _page_cache_deadline(headers) -> float | None:
     if expires:
         try:
             deadlines.append(parsedate_to_datetime(expires).timestamp())
-        except (ValueError, TypeError, OverflowError):
+        except (ValueError, TypeError, OverflowError, OSError, AttributeError):
             pass
     match = re.search(r'(?:^|,)\s*max-age\s*=\s*(\d+)', lowered.get('cache-control', ''), re.I)
     if match:
@@ -108,111 +109,126 @@ def collect(settings: Settings, corp_id: int, module: str, token: str):
     records: dict[str, dict] = {}
     complete, warning = True, ''
     cache_until = 0
+    had_response = False
 
     def note_cache(headers):
-        nonlocal cache_until
+        nonlocal cache_until, had_response
+        had_response = True
         # Respect upstream cache hints in addition to our conservative minimum TTL.
-        # Using max-age from receipt (without subtracting Age) errs on the safe side.
-        match = re.search(r'(?:^|,)\s*max-age\s*=\s*(\d+)', headers.get('Cache-Control', ''), re.I)
-        if match:
-            cache_until = max(cache_until, int(time.time()) + min(int(match.group(1)), 30 * 86400))
-        expires = headers.get('Expires')
-        if expires:
-            try:
-                cache_until = max(cache_until, min(int(parsedate_to_datetime(expires).timestamp()), int(time.time()) + 30 * 86400))
-            except (ValueError, TypeError, OverflowError):
-                pass
+        cache_until = max(cache_until, cache_deadline(headers, time.time()))
 
-    if module == 'members':
-        ids, headers = esi_get(settings, base + '/members', token)
-        note_cache(headers)
-        if not isinstance(ids, list):
-            raise ExternalError('Не удалось получить полный список участников.')
-        ids = [_int_id(i) for i in ids]
-        if len(set(ids)) != len(ids):
-            raise ExternalError('Список участников ESI содержит повторы; прежние данные сохранены.', retry_after=60)
-        names = esi_names(settings, ids)
-        records = {str(i): {'id': i, 'name': names.get(i, '')} for i in ids}
-    elif module == 'contracts':
-        items = _pages(settings, base + '/contracts', token, note_cache=note_cache)
-        _require_unique_objects(items, 'contract_id')
-        for item in items:
-            records[str(_int_id(item.get('contract_id')))] = item
-    elif module == 'citadels':
-        items = _pages(settings, base + '/structures', token, note_cache=note_cache)
-        _require_unique_objects(items, 'structure_id')
-        ids = [item.get(k) for item in items for k in ('type_id', 'system_id') if isinstance(item.get(k), int)]
-        names = esi_names(settings, ids)
-        for item in items:
-            item = dict(item)
-            item['system_name'] = names.get(item.get('system_id'), '')
-            item['type_name'] = names.get(item.get('type_id'), '')
-            records[str(_int_id(item.get('structure_id')))] = item
-    elif module == 'pos':
-        items = _pages(settings, base + '/starbases', token, note_cache=note_cache)
-        _require_unique_objects(items, 'starbase_id')
-        ids = [item.get(k) for item in items for k in ('type_id', 'system_id') if isinstance(item.get(k), int)]
-        names = esi_names(settings, ids)
-        for item in items:
-            starbase_id = _int_id(item.get('starbase_id'))
-            system_id = _int_id(item.get('system_id'))
-            detail, headers = esi_get(settings, base + f'/starbases/{starbase_id}', token, {'system_id': system_id})
+    try:
+        if module == 'members':
+            ids, headers = esi_get(settings, base + '/members', token)
             note_cache(headers)
-            if not isinstance(detail, dict):
-                raise ExternalError('Неполные данные POS; прежний список сохранён.')
-            item = dict(item)
-            item.update({'system_name': names.get(system_id, ''), 'type_name': names.get(item.get('type_id'), ''),
-                         'fuels': detail.get('fuels', [])})
-            records[str(starbase_id)] = item
-    elif module == 'wallets':
-        items, headers = esi_get(settings, base + '/wallets', token)
-        note_cache(headers)
-        if not isinstance(items, list):
-            raise ExternalError('Не удалось получить балансы кошельков.')
-        _require_unique_objects(items, 'division')
-        for item in items:
-            division = _int_id(item.get('division'))
-            records[str(division)] = item
-    elif module == 'journal':
-        for division in range(1, 8):
-            items = _pages(settings, base + f'/wallets/{division}/journal', token, note_cache=note_cache)
-            _require_unique_objects(items, 'id')
+            if not isinstance(ids, list):
+                raise ExternalError('Не удалось получить полный список участников.')
+            ids = [_int_id(i) for i in ids]
+            if len(set(ids)) != len(ids):
+                raise ExternalError('Список участников ESI содержит повторы; прежние данные сохранены.', retry_after=60)
+            names = esi_names(settings, ids)
+            records = {str(i): {'id': i, 'name': names.get(i, '')} for i in ids}
+        elif module == 'contracts':
+            items = _pages(settings, base + '/contracts', token, note_cache=note_cache)
+            _require_unique_objects(items, 'contract_id')
             for item in items:
-                entry_id = _int_id(item.get('id'))
-                records[f'{division}:{entry_id}'] = {**item, 'division': division}
-    elif module == 'transactions':
-        for division in range(1, 8):
-            seen: set[int] = set()
-            cursor = None
-            exhausted = False
-            for _ in range(MAX_TRANSACTION_PAGES):
-                params = {'from_id': cursor} if cursor is not None else None
-                items, headers = esi_get(settings, base + f'/wallets/{division}/transactions', token, params)
+                records[str(_int_id(item.get('contract_id')))] = item
+        elif module == 'citadels':
+            items = _pages(settings, base + '/structures', token, note_cache=note_cache)
+            _require_unique_objects(items, 'structure_id')
+            ids = [item.get(k) for item in items for k in ('type_id', 'system_id') if isinstance(item.get(k), int)]
+            names = esi_names(settings, ids)
+            for item in items:
+                item = dict(item)
+                item['system_name'] = names.get(item.get('system_id'), '')
+                item['type_name'] = names.get(item.get('type_id'), '')
+                records[str(_int_id(item.get('structure_id')))] = item
+        elif module == 'pos':
+            try:
+                items = _pages(settings, base + '/starbases', token, note_cache=note_cache)
+            except ExternalError as exc:
+                raise ExternalError('Запрос списка POS: ' + exc.message, status=exc.status,
+                                    retry_after=exc.retry_after, http_status=exc.http_status,
+                                    cache_until=exc.cache_until, successful_response=exc.successful_response) from exc
+            _require_unique_objects(items, 'starbase_id')
+            ids = [item.get(k) for item in items for k in ('type_id', 'system_id') if isinstance(item.get(k), int)]
+            names = esi_names(settings, ids)
+            for item in items:
+                starbase_id = _int_id(item.get('starbase_id'))
+                system_id = _int_id(item.get('system_id'))
+                try:
+                    detail, headers = esi_get(settings, base + f'/starbases/{starbase_id}', token, {'system_id': system_id})
+                except ExternalError as exc:
+                    # Distinguish a refusal on one POS's details from the POS list.
+                    raise ExternalError('Запрос деталей POS: ' + exc.message, status=exc.status,
+                                        retry_after=exc.retry_after, http_status=exc.http_status,
+                                        cache_until=exc.cache_until, successful_response=exc.successful_response) from exc
                 note_cache(headers)
-                if not isinstance(items, list):
-                    raise ExternalError('Неполный список транзакций; прежние данные сохранены.')
-                _require_objects(items)
-                if not items:
-                    exhausted = True
-                    break
-                new_ids = []
+                if not isinstance(detail, dict):
+                    raise ExternalError('Неполные данные POS; прежний список сохранён.')
+                item = dict(item)
+                item.update({'system_name': names.get(system_id, ''), 'type_name': names.get(item.get('type_id'), ''),
+                             'fuels': detail.get('fuels', [])})
+                records[str(starbase_id)] = item
+        elif module == 'wallets':
+            items, headers = esi_get(settings, base + '/wallets', token)
+            note_cache(headers)
+            if not isinstance(items, list):
+                raise ExternalError('Не удалось получить балансы кошельков.')
+            _require_unique_objects(items, 'division')
+            for item in items:
+                division = _int_id(item.get('division'))
+                records[str(division)] = item
+        elif module == 'journal':
+            for division in range(1, 8):
+                items = _pages(settings, base + f'/wallets/{division}/journal', token, note_cache=note_cache)
+                _require_unique_objects(items, 'id')
                 for item in items:
-                    tx_id = _int_id(item.get('transaction_id'))
-                    if tx_id not in seen:
-                        records[f'{division}:{tx_id}'] = {**item, 'division': division}
-                        new_ids.append(tx_id)
-                        seen.add(tx_id)
-                last_id = _int_id(items[-1].get('transaction_id'))
-                if not new_ids or cursor == last_id:
-                    exhausted = True
-                    break
-                cursor = last_id
-            if not exhausted:
-                complete = False
-        if not complete:
-            warning = 'Получена ограниченная выборка транзакций; более старая история может отсутствовать.'
-    else:
-        raise ExternalError('Неизвестный раздел синхронизации')
+                    entry_id = _int_id(item.get('id'))
+                    records[f'{division}:{entry_id}'] = {**item, 'division': division}
+        elif module == 'transactions':
+            for division in range(1, 8):
+                seen: set[int] = set()
+                cursor = None
+                exhausted = False
+                for _ in range(MAX_TRANSACTION_PAGES):
+                    params = {'from_id': cursor} if cursor is not None else None
+                    items, headers = esi_get(settings, base + f'/wallets/{division}/transactions', token, params)
+                    note_cache(headers)
+                    if not isinstance(items, list):
+                        raise ExternalError('Неполный список транзакций; прежние данные сохранены.')
+                    _require_objects(items)
+                    if not items:
+                        exhausted = True
+                        break
+                    new_ids = []
+                    for item in items:
+                        tx_id = _int_id(item.get('transaction_id'))
+                        if tx_id not in seen:
+                            records[f'{division}:{tx_id}'] = {**item, 'division': division}
+                            new_ids.append(tx_id)
+                            seen.add(tx_id)
+                    last_id = _int_id(items[-1].get('transaction_id'))
+                    if not new_ids or cursor == last_id:
+                        exhausted = True
+                        break
+                    cursor = last_id
+                if not exhausted:
+                    complete = False
+            if not complete:
+                warning = 'Получена ограниченная выборка транзакций; более старая история может отсутствовать.'
+        else:
+            raise ExternalError('Неизвестный раздел синхронизации')
+    except ExternalError as exc:
+        if had_response or exc.successful_response:
+            # A later page/detail failed; do not re-fetch earlier cached pages
+            # before their observed cache deadline or the module's minimum TTL.
+            exc.cache_until = max(exc.cache_until, cache_until, math.ceil(time.time()) + MODULE_TTL[module])
+        raise
+    except Exception as exc:
+        deadline = max(cache_until, math.ceil(time.time()) + MODULE_TTL[module]) if had_response else 0
+        raise ExternalError('Внутренняя ошибка синхронизации. Предыдущие данные сохранены.',
+                            cache_until=deadline) from exc
     return records, complete, warning, cache_until
 
 
@@ -278,18 +294,21 @@ def apply_snapshot(db: Database, settings: Settings, corp_id: int, module: str, 
             for rid in old.keys() - records.keys():
                 conn.execute('DELETE FROM records WHERE corporation_id=? AND module=? AND record_id=?', (corp_id, module, rid))
         status = 'ok' if complete else 'partial'
-        conn.execute('INSERT INTO sync_states(corporation_id,module,status,last_success,next_allowed_at,last_error,source_character_id,complete,revision) '
-                     'VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(corporation_id,module) DO UPDATE SET status=excluded.status,last_success=excluded.last_success,'
-                     'next_allowed_at=excluded.next_allowed_at,last_error=excluded.last_error,source_character_id=excluded.source_character_id,complete=excluded.complete,revision=excluded.revision',
-                     (corp_id, module, status, now, max(now + MODULE_TTL[module], cache_until), warning or None, source_id, int(complete), revision))
+        conn.execute('INSERT INTO sync_states(corporation_id,module,status,last_success,next_allowed_at,last_error,source_character_id,complete,revision,last_snapshot_count) '
+                     'VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(corporation_id,module) DO UPDATE SET status=excluded.status,last_success=excluded.last_success,'
+                     'next_allowed_at=excluded.next_allowed_at,last_error=excluded.last_error,source_character_id=excluded.source_character_id,'
+                     'complete=excluded.complete,revision=excluded.revision,last_snapshot_count=excluded.last_snapshot_count,retry_source_after=NULL',
+                     (corp_id, module, status, now, max(math.ceil(time.time()) + MODULE_TTL[module], cache_until), warning or None, source_id, int(complete), revision, len(records)))
 
 
-def _record_error(db: Database, corp_id: int, module: str, message: str, retry_after: int, status: str = 'error') -> None:
+def _record_error(db: Database, corp_id: int, module: str, message: str, retry_after: int,
+                  status: str = 'error', retry_source_after: int | None = None) -> None:
     now = int(time.time())
     with db.connection() as conn:
-        conn.execute('INSERT INTO sync_states(corporation_id,module,status,next_allowed_at,last_error,complete,revision) VALUES(?,?,?,?,?,0,0) '
-                     'ON CONFLICT(corporation_id,module) DO UPDATE SET status=excluded.status,next_allowed_at=excluded.next_allowed_at,last_error=excluded.last_error',
-                     (corp_id, module, status, now + max(60, retry_after), message[:500]))
+        conn.execute('INSERT INTO sync_states(corporation_id,module,status,next_allowed_at,last_error,complete,revision,retry_source_after) VALUES(?,?,?,?,?,0,0,?) '
+                     'ON CONFLICT(corporation_id,module) DO UPDATE SET status=excluded.status,next_allowed_at=excluded.next_allowed_at,'
+                     'last_error=excluded.last_error,retry_source_after=excluded.retry_source_after',
+                     (corp_id, module, status, now + max(60, retry_after), message[:500], retry_source_after))
 
 
 def sync_module(db: Database, settings: Settings, corp_id: int, module: str) -> str:
@@ -313,23 +332,49 @@ def sync_module(db: Database, settings: Settings, corp_id: int, module: str) -> 
         if not candidates:
             _record_error(db, corp_id, module, 'Нет авторизованного источника с нужным разрешением.', 3600, 'no_source')
             return 'no_source'
+        if state and state['retry_source_after'] in candidates:
+            # An earlier source failed after receiving a cacheable page. Try a
+            # different one when the shared cooldown ends, rather than refetching
+            # that page immediately or permanently starving the backup.
+            index = candidates.index(state['retry_source_after']) + 1
+            candidates = candidates[index:] + candidates[:index]
         with db.connection() as conn:
             conn.execute("INSERT INTO sync_states(corporation_id,module,status,complete,revision) VALUES(?,?,'running',0,0) "
                          "ON CONFLICT(corporation_id,module) DO UPDATE SET status='running',last_error=NULL", (corp_id, module))
         last_error = None
+        last_stage, last_source, retry_source_after = '', None, None
         for source_id in candidates:
+            stage = 'Проверка или обновление авторизации'
             try:
                 with source_lock(source_id):
                     token = refresh_source(settings, db, source_id, MODULE_SCOPES[module])
+                    stage = 'Получение данных ESI'
                     records, complete, warning, cache_until = collect(settings, corp_id, module, token)
-                    apply_snapshot(db, settings, corp_id, module, source_id, records, complete, warning, cache_until)
+                    stage = 'Сохранение снимка'
+                    try:
+                        apply_snapshot(db, settings, corp_id, module, source_id, records, complete, warning, cache_until)
+                    except Exception as exc:
+                        # Collection succeeded, so its pages may be cached even if
+                        # the local database rejected the snapshot transaction.
+                        raise ExternalError('Не удалось сохранить снимок. Предыдущие данные сохранены.',
+                                            cache_until=max(cache_until, math.ceil(time.time()) + MODULE_TTL[module])) from exc
                 return 'ok' if complete else 'partial'
             except ExternalError as exc:
-                last_error = exc
+                last_error, last_stage, last_source = exc, stage, source_id
+                if exc.status in (401, 403) and exc.cache_until > int(time.time()):
+                    retry_source_after = source_id
+                    break
                 if exc.status not in (401, 403):
                     break
         if last_error:
-            _record_error(db, corp_id, module, last_error.message, last_error.retry_after or 900)
+            # Only static, safe context is stored: never the raw URL, body or token.
+            # HTTP status is distinct from local 401/403 classifications.
+            http_status = f', HTTP {last_error.http_status}' if last_error.http_status is not None else ''
+            message = f'{last_stage} (источник #{last_source}{http_status}): {last_error.message}'
+            if retry_source_after is not None and len(candidates) > 1:
+                message += ' Резервный источник будет проверен после истечения кеша.'
+            delay = max(last_error.retry_after or 900, last_error.cache_until - int(time.time()))
+            _record_error(db, corp_id, module, message, delay, retry_source_after=retry_source_after)
             if last_error.status == 429:
                 # Conservative global pause avoids hammering other modules or corporations
                 # while a shared/IP error limit may also be in effect.
@@ -351,9 +396,16 @@ def sync_corporation(db: Database, settings: Settings, corp_id: int) -> None:
     if settings.demo:
         now = int(time.time())
         with db.connection() as conn:
-            conn.execute('UPDATE sync_states SET last_success=?,next_allowed_at=? WHERE corporation_id=?', (now, now, corp_id))
             # Fictional contracts remain in the simulated current snapshot, not the archive.
-            conn.execute("UPDATE records SET observed_at=? WHERE corporation_id=? AND module='contracts'", (now, corp_id))
+            rows = conn.execute("SELECT record_id,data FROM records WHERE corporation_id=? AND module='contracts'", (corp_id,)).fetchall()
+            for row in rows:
+                item = json.loads(row['data'])
+                item['_archived'] = False
+                conn.execute("UPDATE records SET data=?,observed_at=? WHERE corporation_id=? AND module='contracts' AND record_id=?",
+                             (dump(item), now, corp_id, row['record_id']))
+            conn.execute('UPDATE sync_states SET last_success=?,next_allowed_at=?,last_snapshot_count='
+                         '(SELECT COUNT(*) FROM records r WHERE r.corporation_id=sync_states.corporation_id AND r.module=sync_states.module) '
+                         'WHERE corporation_id=?', (now, now, corp_id))
         return
     for module in MODULE_SCOPES:
         if sync_module(db, settings, corp_id, module) == 'rate_limited':

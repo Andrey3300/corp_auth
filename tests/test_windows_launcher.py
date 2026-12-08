@@ -22,8 +22,8 @@ def copy_launcher_and_backend(tmp_path):
     return target / 'run_live.py'
 
 
-def run_check(launcher, *, env=None):
-    return subprocess.run([sys.executable, str(launcher), '--check'], cwd=launcher.parent,
+def run_check(launcher, *, env=None, args=()):
+    return subprocess.run([sys.executable, str(launcher), '--check', *args], cwd=launcher.parent,
                           env=dict(os.environ, **(env or {})), capture_output=True, text=True, timeout=20)
 
 
@@ -76,20 +76,34 @@ def test_launcher_starts_one_loopback_worker_without_access_logs(tmp_path):
     # Replace only the actual server start; validate the complete launch arguments.
     stub = '''
 import runpy, sys, types
+launcher, expected_port, args = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 uvicorn = types.ModuleType("uvicorn")
 def run(app, *, host, port, workers, access_log):
     assert app == "backend.main:app"
-    assert (host, port, workers, access_log) == ("127.0.0.1", 8000, 1, False)
+    assert (host, port, workers, access_log) == ("127.0.0.1", expected_port, 1, False)
     print("EXPECTED_LAUNCH")
 uvicorn.run = run
 sys.modules["uvicorn"] = uvicorn
-sys.argv = [sys.argv[1]]
-runpy.run_path(sys.argv[0], run_name="__main__")
+sys.argv = [launcher, *args]
+runpy.run_path(launcher, run_name="__main__")
 '''
-    result = subprocess.run([sys.executable, '-c', stub, str(launcher)], cwd=launcher.parent,
-                            env=dict(os.environ, APP_MODE='demo'), capture_output=True, text=True, timeout=20)
-    assert result.returncode == 0, result.stderr
-    assert 'EXPECTED_LAUNCH' in result.stdout
+    for expected_port, args in ((3000, ()), (3000, ('--port', '3000')), (8000, ('--port', '8000'))):
+        result = subprocess.run([sys.executable, '-c', stub, str(launcher), str(expected_port), *args],
+                                cwd=launcher.parent, env=dict(os.environ, APP_MODE='demo'),
+                                capture_output=True, text=True, timeout=20)
+        assert result.returncode == 0, result.stderr
+        assert 'EXPECTED_LAUNCH' in result.stdout
+        assert f'127.0.0.1:{expected_port}' in result.stdout
+
+
+def test_launcher_checks_port_range(tmp_path):
+    launcher = copy_launcher_and_backend(tmp_path)
+    (tmp_path / '.env').write_text(env_text(), encoding='utf-8')
+    assert run_check(launcher, args=('--port', '3000')).returncode == 0
+    for port in ('0', '65536', '-1', 'not-a-number'):
+        result = run_check(launcher, args=('--port', port))
+        assert result.returncode != 0
+        assert 'порт должен быть числом от 1 до 65535' in result.stderr
 
 
 def test_launcher_refuses_insecure_or_local_config_and_disabled_worker(tmp_path):

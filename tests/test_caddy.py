@@ -88,7 +88,7 @@ def test_proxy_auth_redirect_limits_and_redacts_http_error_logs(tmp_path):
     config = config.replace('{\n', f'{{\n\tlocal_certs\n\tskip_install_trust\n\thttp_port {http_port}\n\thttps_port {https_port}\n', 1)
     config = config.replace('korpus.example.invalid', f'localhost:{https_port}')
     config = config.replace('REPLACE_WITH_BCRYPT_HASH', hashed)
-    config = config.replace('reverse_proxy 127.0.0.1:8000', f'reverse_proxy 127.0.0.1:{backend.server_port}')
+    config = config.replace('reverse_proxy 127.0.0.1:3000', f'reverse_proxy 127.0.0.1:{backend.server_port}')
     config_path = tmp_path / 'Caddyfile'
     config_path.write_text(config, encoding='utf-8')
 

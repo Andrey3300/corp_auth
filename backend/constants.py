@@ -14,8 +14,11 @@ MODULE_SCOPES = {
     'journal': WALLET_SCOPE,
     'transactions': WALLET_SCOPE,
 }
-MODULE_TTL = {'members': 3600, 'contracts': 300, 'citadels': 3600, 'pos': 3600,
-              'wallets': 300, 'journal': 3600, 'transactions': 3600}
+# Minimum local intervals between accepted snapshots, not CCP's cache TTLs.
+# Contracts and balances are deliberately polled every 15 min (ESI cache: 5 min).
+# Endpoints with a one-hour cache must not be polled every 15 minutes.
+MODULE_TTL = {'members': 3600, 'contracts': 900, 'citadels': 3600, 'pos': 3600,
+              'wallets': 900, 'journal': 3600, 'transactions': 3600}
 MODULE_PERMISSIONS = {'members': 'members', 'contracts': 'contracts', 'citadels': 'structures',
                       'pos': 'structures', 'wallets': 'finance', 'journal': 'finance',
                       'transactions': 'finance'}
