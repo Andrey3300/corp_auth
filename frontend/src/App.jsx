@@ -1,4 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { watchScreenRefresh } from './autoRefresh'
+import { MODULE_PERMISSIONS, initialWorkspace, isTemporaryReadError, reconcileWorkspace, restrictWorkspace, revokeWorkspace } from './workspaceData'
 import {
   Activity, AlertCircle, AlertTriangle, ArrowDownLeft, ArrowRight, ArrowUpRight,
   Bell, Boxes, Check, CheckCircle2, ChevronDown, ChevronRight, CircleHelp,
@@ -32,23 +34,39 @@ const TYPE_LABELS = { courier: 'Доставка', item_exchange: 'Обмен', 
 const CONTRACT_STATUS = { outstanding: 'Открыт', in_progress: 'В работе', finished: 'Завершён', finished_issuer: 'Завершён', finished_contractor: 'Завершён', cancelled: 'Отменён', deleted: 'Удалён', failed: 'Не выполнен', rejected: 'Отклонён', reversed: 'Возвращён' }
 const STRUCTURE_STATUS = { shield_vulnerable: 'Щит уязвим', armor_vulnerable: 'Броня уязвима', hull_vulnerable: 'Корпус уязвим', shield_reinforce: 'Таймер щита', armor_reinforce: 'Таймер брони', hull_reinforce: 'Таймер корпуса', anchoring: 'Установка', unanchoring: 'Снятие', online: 'В сети', offline: 'Не в сети', onlining: 'Запуск', reinforced: 'Усиление' }
 
-async function api(path, { method = 'GET', body, csrf } = {}) {
+class ApiError extends Error {
+  constructor(message, status) { super(message); this.status = status }
+}
+
+async function api(path, { method = 'GET', body, csrf, signal, onRefusal } = {}) {
   const headers = { Accept: 'application/json' }
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   if (csrf) headers['X-CSRF-Token'] = csrf
   let response
   try {
-    response = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), credentials: 'same-origin' })
-  } catch {
-    throw new Error('Не удалось связаться с сервером. Проверьте подключение.')
+    response = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), credentials: 'same-origin', signal })
+  } catch (err) {
+    if (err?.name === 'AbortError' || signal?.aborted) throw err
+    throw new ApiError('Не удалось связаться с сервером. Проверьте подключение.', 0)
+  }
+  // Respond to explicit access failures as soon as headers arrive; a slow or
+  // interrupted error body must not leave the previous private data visible.
+  if (signal?.aborted) throw new DOMException('Запрос отменён', 'AbortError')
+  if (!response.ok) {
+    if (response.status === 401 && path !== '/api/auth/mfa') window.dispatchEvent(new Event('korpus:session-expired'))
+    else if (!isTemporaryReadError({ status: response.status })) onRefusal?.(response.status)
   }
   let data = null
-  try { data = await response.json() } catch { /* Some responses can have no body. */ }
+  try { data = await response.json() } catch (err) {
+    if (err?.name === 'AbortError' || signal?.aborted) throw err
+    if (response.ok && response.status !== 204) throw new ApiError('Сервер вернул некорректные данные.', 502)
+  }
+  // A response from an obsolete corporation/session must not change the UI.
+  if (signal?.aborted) throw new DOMException('Запрос отменён', 'AbortError')
   if (!response.ok) {
     const detail = typeof data?.detail === 'string' ? data.detail : `Ошибка запроса (${response.status})`
     if (response.status === 403 && detail.includes('одноразовым кодом')) window.dispatchEvent(new Event('korpus:mfa-required'))
-    if (response.status === 401 && path !== '/api/auth/mfa') window.dispatchEvent(new Event('korpus:session-expired'))
-    throw new Error(detail)
+    throw new ApiError(detail, response.status)
   }
   return data
 }
@@ -115,14 +133,16 @@ function Empty({ icon: Icon = Database, title = 'Пока нет данных', 
 function DataState({ state, sourceName, compact = false, label }) {
   if (!state) return <div className={`data-state data-state-warning ${compact ? 'compact' : ''}`}><AlertCircle size={14}/><span>{label ? `${label}: ` : ''}нет синхронизации. Нужен авторизованный источник ESI.</span></div>
   const running = state.status === 'running'
-  const ttl = ({ members: 3600, contracts: 300, citadels: 3600, pos: 3600, wallets: 300, journal: 3600, transactions: 3600 })[state.module] || 3600
+  const ttl = ({ members: 3600, contracts: 900, citadels: 3600, pos: 3600, wallets: 900, journal: 3600, transactions: 3600 })[state.module] || 3600
   const stale = state.last_success && Date.now() / 1000 - state.last_success > ttl * 2
   const bad = ['error', 'no_source', 'partial'].includes(state.status) || (!running && stale)
+  const retry = ['error', 'no_source', 'partial'].includes(state.status) && state.next_allowed_at > Date.now() / 1000
   return <div className={`data-state ${bad ? 'data-state-warning' : ''} ${compact ? 'compact' : ''}`}>
     {bad ? <AlertTriangle size={14}/> : running ? <RefreshCw size={14}/> : <CheckCircle2 size={14}/>}
     <span>{label ? `${label}: ` : ''}{bad ? (state.last_error || (stale ? 'данные могли устареть' : 'данные могут быть неполными')) : running ? 'обновление…' : 'обновлено'}
       {state.last_success ? ` · ${relative(state.last_success)}` : ''}
       {state.source_character_id ? ` · источник: ${sourceName || `#${state.source_character_id}`}` : ''}
+      {retry ? ` · следующая попытка не раньше ${date(state.next_allowed_at)}` : ''}
     </span>
   </div>
 }
@@ -229,7 +249,7 @@ function Overview({ corp, overview, datasets, events, navigate, session }) {
       {has('contracts') && <section className="panel"><PanelHead icon={FileText} title="Корпоративные контракты" subtitle="Последние доступные записи" action="Все контракты" onAction={() => navigate('contracts')}/><DataState state={states.contracts} sourceName={getSourceName(overview, states.contracts)} compact/>{sortedContracts.length ? <div>{sortedContracts.slice(0, 4).map(c => <ContractRow item={c} key={c.contract_id}/>)}</div> : <Empty title={known('contracts') ? 'Контрактов не найдено' : 'Контракты ещё не загружены'} description="Личные контракты в этом разделе не отображаются."/>}</section>}
     </div><div className="dashboard-right">
       {has('structures') && <section className="panel"><PanelHead icon={Boxes} title="Структуры" subtitle="Цитадели и POS" action="Подробнее" onAction={() => navigate('structures')}/><DataState label="Upwell" state={states.citadels} sourceName={getSourceName(overview, states.citadels)} compact/><DataState label="POS" state={states.pos} sourceName={getSourceName(overview, states.pos)} compact/><div className="structure-overview">{[...citadels.map(item => ({ item, isPos: false })), ...pos.map(item => ({ item, isPos: true }))].slice(0, 3).map(({ item, isPos }) => <StructureItem item={item} isPos={isPos} key={item.structure_id || item.starbase_id}/>)}{!citadels.length && !pos.length && <Empty title="Нет данных о структурах" description="Проверьте источник и права в EVE."/>}</div><div className="panel-bottom-line"><span>UPWELL / POS</span><span>{known('citadels') && known('pos') ? `${citadels.length} / ${pos.length}` : '—'}</span></div></section>}
-      <section className="panel"><PanelHead icon={Activity} title="Лента событий" subtitle="Изменения в корпорации" action="Все" onAction={() => navigate('events')}/>{events.length ? events.slice(0, 4).map(e => <EventRow key={e.id} event={e}/>) : <Empty title="Новых событий нет" description="События появятся после обнаружения изменений."/>}<div className="event-note"><span className="status-dot"/> {session.mode === 'demo' ? 'Показаны примеры событий' : 'Уведомления зависят от интервалов ESI'}</div></section>
+      <section className="panel"><PanelHead icon={Activity} title="Лента событий" subtitle="Изменения в корпорации" action="Все" onAction={() => navigate('events')}/>{events === null ? <Empty title="Лента событий недоступна" description="Не удалось загрузить события с сервера сайта."/> : events.length ? events.slice(0, 4).map(e => <EventRow key={e.id} event={e}/>) : <Empty title="Новых событий нет" description="События появятся после обнаружения изменений."/>}<div className="event-note"><span className="status-dot"/> {session.mode === 'demo' ? 'Показаны примеры событий' : 'Уведомления зависят от интервалов ESI'}</div></section>
     </div></div>
   </>
 }
@@ -244,14 +264,16 @@ function Members({ data, overview }) {
   return <><SectionHead eyebrow="КОРПОРАТИВНЫЕ ДАННЫЕ / 01" title="Состав корпорации" subtitle="Полный список участников из ESI и их связь с платформой."/><div className="page-stat-strip"><div><span>ВСЕГО В СОСТАВЕ</span><strong>{data?.state?.last_success ? number(all.length) : '—'}</strong></div><div><span>ПОДКЛЮЧЕНО К САЙТУ</span><strong>{data?.state?.last_success ? number(linked) : '—'}</strong></div><div><span>БЕЗ ПОДКЛЮЧЕНИЯ</span><strong>{data?.state?.last_success ? number(all.length - linked) : '—'}</strong></div></div><section className="panel page-panel"><PanelHead icon={Users} title="Пилоты корпорации" subtitle="Связь с сайтом не означает доступ к личным данным"/><DataState state={data?.state} sourceName={getSourceName(overview, data?.state)}/><div className="filters"><label className="search-field"><Search size={16}/><span className="sr-only">Поиск пилота</span><input placeholder="Поиск по имени или ID" value={query} onChange={e => { setQuery(e.target.value); setVisible(30) }}/></label><label className="select-field"><SlidersHorizontal size={15}/><span className="sr-only">Статус подключения</span><select value={filter} onChange={e => { setFilter(e.target.value); setVisible(30) }}><option value="all">Все пилоты</option><option value="linked">Подключённые</option><option value="unlinked">Не подключённые</option></select><ChevronDown size={14}/></label><span className="filter-count">Найдено: {items.length}</span></div>{items.length ? <><div className="table-labels members-labels"><span>ПИЛОТ</span><span>CHARACTER ID</span><span>НА САЙТЕ</span><span/></div>{items.slice(0, visible).map((m, i) => <MemberRow item={m} key={m.id} index={i}/>)}{visible < items.length && <button className="show-more" onClick={() => setVisible(v => v + 30)}>Показать ещё <ChevronDown size={15}/></button>}</> : <Empty icon={Users} title={all.length ? 'Ничего не найдено' : data?.state?.last_success ? 'В составе нет участников' : 'Состав ещё не загружен'} description={all.length ? 'Попробуйте изменить запрос или фильтр.' : 'Нужен персонаж-источник с доступом к составу корпорации.'}/>}</section></>
 }
 
-function Contracts({ data, overview }) {
+function Contracts({ data, overview, mode }) {
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')
   const [type, setType] = useState('all')
   const [visible, setVisible] = useState(30)
   const all = data?.items || []
+  const snapshotCount = data?.state?.last_snapshot_count
+  const archivedCount = all.filter(c => c._archived).length
   const items = useMemo(() => [...all].filter(c => `${c.contract_id} ${c.title || ''} ${c.issuer_name || ''} ${c.issuer_id || ''} ${c.assignee_id || ''} ${c.acceptor_id || ''}`.toLowerCase().includes(query.toLowerCase().trim()) && (type === 'all' || c.type === type) && (filter === 'all' || (filter === 'active' ? ACTIVE_CONTRACTS.has(c.status) && !c._archived : filter === 'archive' ? c._archived : c.status === filter))).sort((a, b) => (b.date_issued || '').localeCompare(a.date_issued || '')), [all, query, filter, type])
-  return <><SectionHead eyebrow="КОРПОРАТИВНЫЕ ДАННЫЕ / 02" title="Контракты" subtitle="Контракты корпорации; личные контракты здесь не смешиваются."/><div className="inline-notice"><CircleHelp size={17}/><span>ESI обычно возвращает контракты за последние 30 дней и находящиеся в работе. Более старые записи сохраняются только после их загрузки.</span></div><section className="panel page-panel"><PanelHead icon={FileText} title="Корпоративные контракты" subtitle="Просмотр без изменения в игре"/><DataState state={data?.state} sourceName={getSourceName(overview, data?.state)}/><div className="filters"><label className="search-field"><Search size={16}/><span className="sr-only">Поиск контракта</span><input placeholder="Название, ID или издатель" value={query} onChange={e => { setQuery(e.target.value); setVisible(30) }}/></label><label className="select-field"><SlidersHorizontal size={15}/><span className="sr-only">Фильтр контрактов</span><select value={filter} onChange={e => { setFilter(e.target.value); setVisible(30) }}><option value="all">Все контракты</option><option value="active">Активные</option><option value="outstanding">Открытые</option><option value="in_progress">В работе</option><option value="archive">Архив</option></select><ChevronDown size={14}/></label><label className="select-field"><span className="sr-only">Тип контракта</span><select value={type} onChange={e => { setType(e.target.value); setVisible(30) }}><option value="all">Все типы</option><option value="courier">Доставка</option><option value="item_exchange">Обмен</option><option value="auction">Аукцион</option><option value="loan">Заём</option></select><ChevronDown size={14}/></label><span className="filter-count">Найдено: {items.length}</span></div>{items.length ? <><div className="table-labels contracts-labels"><span>КОНТРАКТ</span><span>СУММА</span><span>СТАТУС</span><span>ИСТЕКАЕТ</span></div>{items.slice(0, visible).map(c => <ContractRow key={c.contract_id} item={c}/>)}{visible < items.length && <button className="show-more" onClick={() => setVisible(v => v + 30)}>Показать ещё <ChevronDown size={15}/></button>}</> : <Empty icon={FileText} title={all.length ? 'Ничего не найдено' : 'Нет доступных контрактов'} description={all.length ? 'Попробуйте изменить фильтры.' : 'Подключите источник ESI или дождитесь синхронизации.'}/>}</section></>
+  return <><SectionHead eyebrow="КОРПОРАТИВНЫЕ ДАННЫЕ / 02" title="Контракты" subtitle="Контракты корпорации; личные контракты здесь не смешиваются."/><div className="inline-notice"><CircleHelp size={17}/><span>ESI обычно возвращает контракты за последние 30 дней и находящиеся в работе. Более старые записи сохраняются только после их загрузки.</span></div><section className="panel page-panel"><PanelHead icon={FileText} title="Корпоративные контракты" subtitle="Просмотр без изменения в игре"/><DataState state={data?.state} sourceName={getSourceName(overview, data?.state)}/>{data?.state?.last_success && <p className="snapshot-note">{Number.isInteger(snapshotCount) ? <>{mode === 'demo' ? 'Демонстрационная выборка' : 'Последняя принятая выборка ESI'}: <strong>{number(snapshotCount)}</strong></> : 'Количество в последней выборке пока неизвестно; появится после следующей успешной синхронизации.'} <span>· Сохранено на сайте: <strong>{number(all.length)}</strong>, из них в архиве: <strong>{number(archivedCount)}</strong></span></p>}<div className="filters"><label className="search-field"><Search size={16}/><span className="sr-only">Поиск контракта</span><input placeholder="Название, ID или издатель" value={query} onChange={e => { setQuery(e.target.value); setVisible(30) }}/></label><label className="select-field"><SlidersHorizontal size={15}/><span className="sr-only">Фильтр контрактов</span><select value={filter} onChange={e => { setFilter(e.target.value); setVisible(30) }}><option value="all">Все контракты</option><option value="active">Активные</option><option value="outstanding">Открытые</option><option value="in_progress">В работе</option><option value="archive">Архив</option></select><ChevronDown size={14}/></label><label className="select-field"><span className="sr-only">Тип контракта</span><select value={type} onChange={e => { setType(e.target.value); setVisible(30) }}><option value="all">Все типы</option><option value="courier">Доставка</option><option value="item_exchange">Обмен</option><option value="auction">Аукцион</option><option value="loan">Заём</option></select><ChevronDown size={14}/></label><span className="filter-count">Найдено: {items.length}</span></div>{items.length ? <><div className="table-labels contracts-labels"><span>КОНТРАКТ</span><span>СУММА</span><span>СТАТУС</span><span>ИСТЕКАЕТ</span></div>{items.slice(0, visible).map(c => <ContractRow key={c.contract_id} item={c}/>)}{visible < items.length && <button className="show-more" onClick={() => setVisible(v => v + 30)}>Показать ещё <ChevronDown size={15}/></button>}</> : <Empty icon={FileText} title={all.length ? 'Ничего не найдено' : 'Нет сохранённых контрактов'} description={all.length ? 'Попробуйте изменить фильтры.' : data?.state?.last_success ? 'Проверьте, что контракт относится к корпорации и доступен через ESI. Старые записи сохраняются, только если были загружены раньше.' : 'Подключите источник ESI или дождитесь синхронизации.'}/>}</section></>
 }
 
 function Structures({ datasets, overview }) {
@@ -382,38 +404,72 @@ function Integrations({ session, notify }) {
   return <><SectionHead eyebrow="ПОДКЛЮЧЕНИЯ" title="Интеграции" subtitle="Каналы доставки событий корпоративной группы."/><div className="integration-grid"><section className="integration-card"><div className="integration-top"><span className="discord-icon"><Bell size={21}/></span><Badge tone={status?.discord_configured ? 'green' : 'muted'}>{status?.discord_configured ? 'Настроен' : 'Не настроен'}</Badge></div><h3>Discord</h3><p>Основной канал: бот публикует обнаруженные события в выбранном канале сервера.</p><div className="integration-details"><span>КАНАЛ</span><strong>{status?.discord_channel_id || 'Не указан'}</strong></div><button className="button button-secondary" onClick={test} disabled={busy}><Bell size={15}/> Тестовое сообщение</button><small className="integration-hint">Настройка токена бота и ID канала выполняется на сервере. Секреты не вводятся на этой странице.</small></section><section className="integration-card muted-card"><div className="integration-top"><span className="integration-icon"><Radio size={21}/></span><Badge tone="muted">Не подключён</Badge></div><h3>Telegram</h3><p>Резервный канал уведомлений. Срок его включения ещё не согласован.</p><div className="integration-details"><span>СТАТУС</span><strong>Не реализован</strong></div></section></div><div className="inline-notice"><AlertCircle size={17}/><span>При сетевом сбое доставка может остаться неподтверждённой; автоматический повтор таких сообщений отключён, чтобы не создавать дубликаты. Статус доступен в ленте событий.</span></div></>
 }
 
-function CorpWorkspace({ corp, session, view, navigate, notify, openSource, refreshSession, startAuth, allCorps }) {
-  const [overview, setOverview] = useState(null)
-  const [datasets, setDatasets] = useState({})
-  const [events, setEvents] = useState([])
-  const [error, setError] = useState('')
+function CorpWorkspace({ corp, session, view, navigate, notify, openSource, refreshSession, startAuth, allCorps, screenRevision, onCorporateDenied }) {
+  const [workspace, setWorkspace] = useState(initialWorkspace)
   const [refreshing, setRefreshing] = useState(false)
   const [revision, setRevision] = useState(0)
   const [syncing, setSyncing] = useState(false)
-  const permittedModules = Object.keys(MODULE_NAMES).filter(m => corp.permissions.includes(({ members: 'members', contracts: 'contracts', citadels: 'structures', pos: 'structures', wallets: 'finance', journal: 'finance', transactions: 'finance' })[m]))
+  const permittedModules = Object.keys(MODULE_NAMES).filter(m => corp.permissions.includes(MODULE_PERMISSIONS[m]))
+  // Restrict synchronously on a changed corporation permission, before the next
+  // network round-trip or effect has completed.
+  const { overview, datasets, events, denied, blocked, error } = restrictWorkspace(workspace, corp.permissions)
+  const effectiveCorp = { ...corp, permissions: corp.permissions.filter(p => !denied.includes(p)) }
   useEffect(() => {
     let alive = true
+    const controller = new AbortController()
+    const granted = corp.permissions
+    setWorkspace(previous => restrictWorkspace(previous, granted))
     const load = async () => {
       setRefreshing(true)
-      const requests = [api(`/api/corporations/${corp.id}/overview`), api(`/api/corporations/${corp.id}/events`), ...permittedModules.map(m => api(`/api/corporations/${corp.id}/records/${m}`))]
+      const read = async (suffix, permission, valid) => {
+        let refusalReported = false
+        const hideRefusedData = () => {
+          if (alive && !controller.signal.aborted) {
+            refusalReported = true
+            setWorkspace(previous => revokeWorkspace(previous, granted, permission ? [permission] : [], !permission))
+          }
+        }
+        try {
+          const value = await api(`/api/corporations/${corp.id}/${suffix}`, { signal: controller.signal, onRefusal: hideRefusedData })
+          if (!valid(value)) throw new ApiError('Сервер вернул некорректные данные.', 502)
+          if (suffix === 'overview') {
+            const removed = granted.filter(p => !value.permissions.includes(p))
+            if (removed.length && alive) {
+              setWorkspace(previous => revokeWorkspace(previous, granted, removed, removed.length === granted.length))
+            }
+          }
+          return value
+        } catch (err) {
+          if (alive && !controller.signal.aborted && !isTemporaryReadError(err)) {
+            // A 401/403 or another definitive refusal must not leave stale
+            // confidential data visible while other requests are still pending.
+            if (!refusalReported) hideRefusedData()
+            if (!permission && err.status !== 401) onCorporateDenied(corp.id, err.message)
+          }
+          throw err
+        }
+      }
+      // These read only the app's stored snapshots; none starts an ESI sync.
+      const requests = [
+        read('overview', null, value => Boolean(value && value.counts && Array.isArray(value.states) && Array.isArray(value.permissions))),
+        read('events', null, Array.isArray),
+        ...permittedModules.map(m => read(`records/${m}`, MODULE_PERMISSIONS[m], value => Boolean(value && Array.isArray(value.items)))),
+      ]
       const results = await Promise.allSettled(requests)
       if (!alive) return
-      if (results[0].status === 'fulfilled') setOverview(results[0].value)
-      if (results[1].status === 'fulfilled') setEvents(results[1].value)
-      const updated = {}
-      permittedModules.forEach((m, i) => { if (results[i + 2].status === 'fulfilled') updated[m] = results[i + 2].value })
-      setDatasets(updated)
-      const failed = results.find(r => r.status === 'rejected')
-      setError(failed ? failed.reason.message : '')
+      setWorkspace(previous => reconcileWorkspace(previous, granted, {
+        overview: results[0], events: results[1],
+        records: Object.fromEntries(permittedModules.map((module, i) => [module, results[i + 2]])),
+      }))
       setRefreshing(false)
     }
     load()
-    return () => { alive = false }
-  // CorpWorkspace is remounted on corporation changes; revision is a deliberate refresh.
-  }, [corp.id, corp.permissions.join(','), revision])
+    return () => { alive = false; controller.abort() }
+  // CorpWorkspace is remounted on account/corporation changes; revisions refresh the screen.
+  }, [corp.id, corp.permissions.join(','), revision, screenRevision, onCorporateDenied])
   useEffect(() => {
     if (!syncing) return undefined
-    const interval = setInterval(() => setRevision(r => r + 1), 15000)
+    const interval = setInterval(() => { if (!document.hidden) setRevision(r => r + 1) }, 15000)
     const timeout = setTimeout(() => setSyncing(false), 120000)
     return () => { clearInterval(interval); clearTimeout(timeout) }
   }, [syncing])
@@ -421,24 +477,28 @@ function CorpWorkspace({ corp, session, view, navigate, notify, openSource, refr
     if (!session.user.is_admin) { setRevision(r => r + 1); return }
     try {
       const result = await api(`/api/corporations/${corp.id}/sync`, { method: 'POST', csrf: session.csrf })
-      notify(result.message); setSyncing(true); setTimeout(() => setRevision(r => r + 1), 1500)
+      notify(result.message); setSyncing(true); setTimeout(() => { if (!document.hidden) setRevision(r => r + 1) }, 1500)
     } catch (err) { notify(err.message, 'error') }
   }
   const activePage = ALL_PAGES.find(p => p.id === view) || PAGES[0]
+  const notLoaded = title => refreshing || !error
+    ? <div className="loading-panel"><LoaderCircle className="spin" size={22}/> Загружаем данные…</div>
+    : <Empty title={title} description="Не удалось получить данные с сервера сайта. Попробуйте ещё раз."/>
   let page
-  if (activePage.permission && !corp.permissions.includes(activePage.permission)) page = <Empty title="Раздел недоступен" description="Администратор может выдать разрешение для этой корпорации."/>
+  if (blocked && !['characters', 'admin', 'integrations'].includes(view)) page = <Empty title="Нет доступа к корпорации" description="Данные скрыты до подтверждения доступа."/>
+  else if (activePage.permission && !effectiveCorp.permissions.includes(activePage.permission)) page = <Empty title="Раздел недоступен" description="Администратор может выдать разрешение для этой корпорации."/>
   else if (activePage.admin && !session.user.is_admin) page = <Empty title="Раздел недоступен" description="Требуются права администратора."/>
-  else if (view === 'members') page = <Members data={datasets.members} overview={overview}/>
-  else if (view === 'contracts') page = <Contracts data={datasets.contracts} overview={overview}/>
-  else if (view === 'structures') page = <Structures datasets={datasets} overview={overview}/>
-  else if (view === 'finance') page = <Finance datasets={datasets} overview={overview}/>
-  else if (view === 'events') page = <Events events={events} mode={session.mode}/>
+  else if (view === 'members') page = datasets.members ? <Members data={datasets.members} overview={overview}/> : notLoaded('Состав недоступен')
+  else if (view === 'contracts') page = datasets.contracts ? <Contracts data={datasets.contracts} overview={overview} mode={session.mode}/> : notLoaded('Контракты недоступны')
+  else if (view === 'structures') page = datasets.citadels || datasets.pos ? <Structures datasets={datasets} overview={overview}/> : notLoaded('Структуры недоступны')
+  else if (view === 'finance') page = datasets.wallets || datasets.journal || datasets.transactions ? <Finance datasets={datasets} overview={overview}/> : notLoaded('Финансы недоступны')
+  else if (view === 'events') page = events !== null ? <Events events={events} mode={session.mode}/> : notLoaded('Лента событий недоступна')
   else if (view === 'characters') page = <Characters session={session} refreshSession={refreshSession} notify={notify} startAuth={startAuth} openSource={openSource}/>
-  else if (view === 'sources') page = <Sources session={session} corp={corp} overview={overview} openSource={openSource}/>
+  else if (view === 'sources') page = overview ? <Sources session={session} corp={corp} overview={overview} openSource={openSource}/> : notLoaded('Источники недоступны')
   else if (view === 'admin') page = <Admin session={session} corps={allCorps} notify={notify}/>
   else if (view === 'integrations') page = <Integrations session={session} notify={notify}/>
-  else page = <Overview corp={corp} overview={overview} datasets={datasets} events={events} navigate={navigate} session={session}/>
-  return <><div className="content-heading"><div><div className="breadcrumbs"><span>КОРПОРАТИВНЫЙ ЦЕНТР</span><ChevronRight size={13}/><b>{activePage.label.toUpperCase()}</b></div><h1>{view === 'overview' ? 'Обзор корпорации' : activePage.label}</h1><p>{view === 'overview' ? <>С возвращением, <strong>{session.user.name}</strong> <span className="hello-star">✦</span></> : corp.name + (corp.ticker ? ` · [${corp.ticker}]` : '')}</p></div><div className="content-heading-actions"><span className="heading-date"><Clock3 size={14}/> {date(Date.now() / 1000, false)}</span><button className="button button-secondary sync-button" onClick={runSync} disabled={refreshing}><RefreshCw size={15} className={refreshing ? 'spin' : ''}/> {session.user.is_admin ? 'Обновить данные' : 'Обновить экран'}</button></div></div>{error && <div className="inline-notice error-notice"><AlertCircle size={17}/><span>Не удалось загрузить часть данных: {error}</span><button onClick={() => setRevision(r => r + 1)}>Повторить</button></div>}{page}<footer className="footer"><span>© КОРПУС · CORPORATION PLATFORM</span><span><ShieldCheck size={13}/> ДАННЫЕ EVE — ТОЛЬКО ДЛЯ ЧТЕНИЯ</span></footer></>
+  else page = overview ? <Overview corp={effectiveCorp} overview={overview} datasets={datasets} events={events} navigate={navigate} session={session}/> : notLoaded('Обзор недоступен')
+  return <><div className="content-heading"><div><div className="breadcrumbs"><span>КОРПОРАТИВНЫЙ ЦЕНТР</span><ChevronRight size={13}/><b>{activePage.label.toUpperCase()}</b></div><h1>{view === 'overview' ? 'Обзор корпорации' : activePage.label}</h1><p>{view === 'overview' ? <>С возвращением, <strong>{session.user.name}</strong> <span className="hello-star">✦</span></> : corp.name + (corp.ticker ? ` · [${corp.ticker}]` : '')}</p></div><div className="content-heading-actions"><span className="heading-date"><Clock3 size={14}/> {date(Date.now() / 1000, false)}</span><button className="button button-secondary sync-button" onClick={runSync} disabled={refreshing}><RefreshCw size={15} className={refreshing ? 'spin' : ''}/> {session.user.is_admin ? 'Обновить данные' : 'Обновить экран'}</button></div></div>{error && <div className="inline-notice error-notice" role="alert"><AlertCircle size={17}/><span>{error}</span><button onClick={() => setRevision(r => r + 1)}>Повторить</button></div>}{page}<div className="subtle-footnote"><RefreshCw size={13}/><span>Экран обновляется каждые 5 минут в активной вкладке; получение из ESI зависит от кеша и доступа.</span></div><footer className="footer"><span>© КОРПУС · CORPORATION PLATFORM</span><span><ShieldCheck size={13}/> ДАННЫЕ EVE — ТОЛЬКО ДЛЯ ЧТЕНИЯ</span></footer></>
 }
 
 function App() {
@@ -451,20 +511,66 @@ function App() {
   const [menuOpen, setMenuOpen] = useState(false)
   const [sourceOpen, setSourceOpen] = useState(false)
   const [bootError, setBootError] = useState('')
+  const [corpsError, setCorpsError] = useState(null)
+  const [screenRevision, setScreenRevision] = useState(0)
+  const corpsRequest = useRef(null)
+  const sessionVersion = useRef(0)
+  const sessionIdentity = useRef(null)
   const notify = useCallback((message, kind = 'success') => { setToast({ message, kind, id: Date.now() }) }, [])
   useEffect(() => { if (!toast) return undefined; const timer = setTimeout(() => setToast(null), 5200); return () => clearTimeout(timer) }, [toast])
-  const refreshSession = useCallback(async () => { const data = await api('/api/session'); setSession(data); return data }, [])
-  useEffect(() => {
-    const handleSessionChange = () => { refreshSession().catch(err => notify(err.message, 'error')) }
-    window.addEventListener('korpus:mfa-required', handleSessionChange)
-    window.addEventListener('korpus:session-expired', handleSessionChange)
-    return () => {
-      window.removeEventListener('korpus:mfa-required', handleSessionChange)
-      window.removeEventListener('korpus:session-expired', handleSessionChange)
+  const applySession = useCallback(data => {
+    const identity = data.authenticated && data.user && !data.user.needs_mfa
+      ? `${data.mode}:${data.user.id}:${Boolean(data.user.is_admin)}` : null
+    if (!identity || identity !== sessionIdentity.current) {
+      // Never carry a prior account's corporation list into a new account/MFA state.
+      corpsRequest.current?.abort()
+      setCorps([])
+      setCorpId(null)
+      setCorpsError(null)
+      setMenuOpen(false)
+      setSourceOpen(false)
     }
-  }, [refreshSession, notify])
+    sessionIdentity.current = identity
+    setSession(data)
+  }, [])
+  const refreshSession = useCallback(async () => {
+    const version = ++sessionVersion.current
+    const data = await api('/api/session')
+    if (version === sessionVersion.current) applySession(data)
+    return data
+  }, [applySession])
+  useEffect(() => {
+    const clearCorporateAccess = () => {
+      sessionVersion.current++
+      sessionIdentity.current = null
+      corpsRequest.current?.abort()
+      setCorps([])
+      setCorpId(null)
+      setCorpsError(null)
+      setMenuOpen(false)
+      setSourceOpen(false)
+    }
+    const handleSessionExpired = () => {
+      clearCorporateAccess()
+      // Hide the previous account immediately even if /api/session is offline.
+      setSession(current => current ? { ...current, authenticated: false, user: null, characters: [], csrf: null } : current)
+      notify('Сессия истекла. Войдите снова.', 'error')
+    }
+    const handleMfaRequired = () => {
+      clearCorporateAccess()
+      setSession(current => current?.authenticated && current.user
+        ? { ...current, user: { ...current.user, needs_mfa: true } } : current)
+    }
+    window.addEventListener('korpus:mfa-required', handleMfaRequired)
+    window.addEventListener('korpus:session-expired', handleSessionExpired)
+    return () => {
+      window.removeEventListener('korpus:mfa-required', handleMfaRequired)
+      window.removeEventListener('korpus:session-expired', handleSessionExpired)
+    }
+  }, [notify])
   useEffect(() => {
     let alive = true
+    const version = ++sessionVersion.current
     ;(async () => {
       try {
         let s = await api('/api/session')
@@ -472,7 +578,7 @@ function App() {
           await api('/api/demo/login', { method: 'POST' })
           s = await api('/api/session')
         }
-        if (alive) setSession(s)
+        if (alive && version === sessionVersion.current) applySession(s)
       } catch (err) { if (alive) setBootError(err.message) }
     })()
     const params = new URLSearchParams(window.location.search)
@@ -487,14 +593,56 @@ function App() {
       if (auth === 'linked') setView('characters')
     }
     return () => { alive = false }
-  }, [notify])
+  }, [notify, applySession])
   const loadCorps = useCallback(async () => {
-    try { const data = await api('/api/corporations'); setCorps(data); setCorpId(current => data.some(c => c.id === current) ? current : data[0]?.id || null) }
-    catch (err) { setCorps([]); notify(err.message, 'error') }
-  }, [notify])
+    corpsRequest.current?.abort()
+    const controller = new AbortController()
+    corpsRequest.current = controller
+    try {
+      const data = await api('/api/corporations', { signal: controller.signal, onRefusal: status => {
+        if (!controller.signal.aborted) {
+          setCorps([])
+          setCorpId(null)
+          setCorpsError({ message: `Ошибка запроса (${status})`, temporary: false, corporate: false })
+        }
+      } })
+      if (controller.signal.aborted) return
+      if (!Array.isArray(data) || data.some(c => !c || typeof c.id !== 'number' || typeof c.name !== 'string' || !Array.isArray(c.permissions))) {
+        throw new ApiError('Сервер вернул некорректный список корпораций.', 502)
+      }
+      setCorps(data)
+      setCorpId(current => data.some(c => c.id === current) ? current : data[0]?.id || null)
+      setCorpsError(null)
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        const temporary = isTemporaryReadError(err)
+        if (!temporary) { setCorps([]); setCorpId(null) }
+        setCorpsError({ message: err.message, temporary, corporate: false })
+      }
+    } finally {
+      if (corpsRequest.current === controller) corpsRequest.current = null
+    }
+  }, [])
+  const handleCorporateDenied = useCallback((id, message) => {
+    // Invalidate an older in-flight permission list before removing this corp.
+    corpsRequest.current?.abort()
+    setCorps(current => current.filter(c => c.id !== id))
+    setCorpId(current => current === id ? null : current)
+    setCorpsError({ message, temporary: false, corporate: true })
+  }, [])
   useEffect(() => {
-    if (session?.authenticated && !session.user?.needs_mfa) loadCorps()
-  }, [session?.authenticated, session?.user?.needs_mfa, loadCorps])
+    if (!session?.authenticated || session.user?.needs_mfa) return undefined
+    loadCorps()
+    return () => corpsRequest.current?.abort()
+  }, [session?.authenticated, session?.user?.needs_mfa, session?.user?.id, session?.user?.is_admin, loadCorps])
+  useEffect(() => {
+    if (!session?.authenticated || session.user?.needs_mfa) return undefined
+    return watchScreenRefresh(() => {
+      // Reload permissions as well as displayed data; these are local GETs only.
+      loadCorps()
+      setScreenRevision(r => r + 1)
+    })
+  }, [session?.authenticated, session?.user?.needs_mfa, session?.user?.id, session?.user?.is_admin, loadCorps])
   const navigate = page => { setView(page); history.replaceState({}, '', `${location.pathname}${location.search}#${page}`); window.scrollTo({ top: 0, behavior: 'smooth' }) }
   const startAuth = async (purpose, modules = []) => {
     setBusy(true)
@@ -514,13 +662,29 @@ function App() {
     try { await api('/api/auth/logout', { method: 'POST', csrf: session.csrf }); if (session.mode === 'demo') sessionStorage.setItem('korpus-demo-logged-out', '1'); setCorps([]); setCorpId(null); await refreshSession(); navigate('overview') }
     catch (err) { notify(err.message, 'error') }
   }
-  const corp = corps.find(c => c.id === corpId) || null
+  const corp = corps.find(c => c.id === corpId) || corps[0] || null
   let body
   if (bootError) body = <div className="single-screen"><div className="mfa-card"><AlertTriangle size={26}/><h1>Сервер недоступен</h1><p>{bootError}</p><button className="button button-primary" onClick={() => location.reload()}>Повторить</button></div></div>
   else if (!session) body = <div className="single-screen splash"><BrandMark size={45}/><LoaderCircle className="spin" size={19}/></div>
   else if (!session.authenticated) body = <LoginScreen session={session} enterDemo={enterDemo} startLogin={() => startAuth('login')} busy={busy}/>
   else if (session.user.needs_mfa) body = <MfaScreen session={session} onVerified={refreshSession} logout={logout} notify={notify}/>
-  else body = <div className="app-shell"><Sidebar session={session} corp={corp} corps={corps} setCorp={setCorpId} view={view} navigate={navigate} logout={logout} open={menuOpen} setOpen={setMenuOpen}/><main className="main-area"><div className="topbar"><div className="topbar-left"><button className="icon-button mobile-menu" onClick={() => setMenuOpen(true)} aria-label="Открыть меню"><Menu size={20}/></button><span className="topbar-mark"><span className="status-dot"/> КОРПОРАТИВНАЯ ПЛАТФОРМА</span><span className="topbar-separator"/><span className="topbar-context">EVE ONLINE</span></div><div className="topbar-right">{session.mode === 'demo' && <span className="demo-badge"><span/> ДЕМО-РЕЖИМ</span>}<span className="topbar-readonly"><ShieldCheck size={15}/> ТОЛЬКО ЧТЕНИЕ</span><button className="topbar-avatar" title="Мои персонажи" onClick={() => navigate('characters')}><Avatar name={session.user.name} small/></button></div></div>{session.mode === 'demo' && <div className="demo-banner"><AlertCircle size={15}/><span><strong>Демонстрация.</strong> Все персонажи и корпоративные данные вымышлены; EVE SSO и Discord не подключены.</span></div>}<div className="content-wrap">{corp ? <CorpWorkspace key={corp.id} corp={corp} session={session} view={view} navigate={navigate} notify={notify} openSource={() => setSourceOpen(true)} refreshSession={refreshSession} startAuth={startAuth} allCorps={corps}/> : <><div className="content-heading"><div><div className="breadcrumbs"><span>КОРПОРАТИВНЫЙ ЦЕНТР</span><ChevronRight size={13}/><b>{(ALL_PAGES.find(p => p.id === view)?.label || 'Обзор').toUpperCase()}</b></div><h1>{ALL_PAGES.find(p => p.id === view)?.label || 'Обзор'}</h1><p>Единая корпоративная группа</p></div></div>{view === 'characters' ? <Characters session={session} refreshSession={refreshSession} notify={notify} startAuth={startAuth} openSource={() => setSourceOpen(true)}/> : view === 'admin' && session.user.is_admin ? <Admin session={session} corps={corps} notify={notify}/> : view === 'integrations' && session.user.is_admin ? <Integrations session={session} notify={notify}/> : view === 'sources' && session.user.is_admin ? <Sources session={session} corp={null} overview={null} openSource={() => setSourceOpen(true)}/> : <section className="panel"><Empty title="Корпорация не подключена" description={session.user.is_admin ? 'Привяжите персонажа, затем авторизуйте его как корпоративный источник ESI.' : 'Обратитесь к администратору за доступом к корпоративным разделам.'} action={session.user.is_admin && <button className="button button-primary" onClick={() => setSourceOpen(true)}><Plus size={15}/> Подключить источник</button>}/></section>}</>}</div></main>{sourceOpen && <SourceModal session={session} startAuth={startAuth} onClose={() => setSourceOpen(false)} notify={notify}/>}</div>
+  else body = <div className="app-shell">
+    <Sidebar session={session} corp={corp} corps={corps} setCorp={setCorpId} view={view} navigate={navigate} logout={logout} open={menuOpen} setOpen={setMenuOpen}/>
+    <main className="main-area">
+      <div className="topbar"><div className="topbar-left"><button className="icon-button mobile-menu" onClick={() => setMenuOpen(true)} aria-label="Открыть меню"><Menu size={20}/></button><span className="topbar-mark"><span className="status-dot"/> КОРПОРАТИВНАЯ ПЛАТФОРМА</span><span className="topbar-separator"/><span className="topbar-context">EVE ONLINE</span></div><div className="topbar-right">{session.mode === 'demo' && <span className="demo-badge"><span/> ДЕМО-РЕЖИМ</span>}<span className="topbar-readonly"><ShieldCheck size={15}/> ТОЛЬКО ЧТЕНИЕ</span><button className="topbar-avatar" title="Мои персонажи" onClick={() => navigate('characters')}><Avatar name={session.user.name} small/></button></div></div>
+      {session.mode === 'demo' && <div className="demo-banner"><AlertCircle size={15}/><span><strong>Демонстрация.</strong> Все персонажи и корпоративные данные вымышлены; EVE SSO и Discord не подключены.</span></div>}
+      <div className="content-wrap">
+        {corpsError && <div className="inline-notice error-notice" role="alert"><AlertCircle size={17}/><span>{corpsError.temporary
+          ? `Не удалось обновить список корпораций: ${corpsError.message} ${corps.length ? 'Показаны ранее полученные данные; права могли измениться.' : ''}`
+          : corpsError.corporate ? 'Доступ к корпорации не подтверждён. Её данные скрыты.' : `Не удалось получить доступ к списку корпораций: ${corpsError.message} Данные скрыты.`}</span><button onClick={() => { loadCorps(); setScreenRevision(r => r + 1) }}>Повторить</button></div>}
+        {corp ? <CorpWorkspace key={`${session.mode}:${session.user.id}:${session.user.is_admin}:${corp.id}`} corp={corp} session={session} view={view} navigate={navigate} notify={notify} openSource={() => setSourceOpen(true)} refreshSession={refreshSession} startAuth={startAuth} allCorps={corps} screenRevision={screenRevision} onCorporateDenied={handleCorporateDenied}/> : <>
+          <div className="content-heading"><div><div className="breadcrumbs"><span>КОРПОРАТИВНЫЙ ЦЕНТР</span><ChevronRight size={13}/><b>{(ALL_PAGES.find(p => p.id === view)?.label || 'Обзор').toUpperCase()}</b></div><h1>{ALL_PAGES.find(p => p.id === view)?.label || 'Обзор'}</h1><p>Единая корпоративная группа</p></div></div>
+          {view === 'characters' ? <Characters session={session} refreshSession={refreshSession} notify={notify} startAuth={startAuth} openSource={() => setSourceOpen(true)}/> : view === 'admin' && session.user.is_admin ? <Admin session={session} corps={corps} notify={notify}/> : view === 'integrations' && session.user.is_admin ? <Integrations session={session} notify={notify}/> : view === 'sources' && session.user.is_admin ? <Sources session={session} corp={null} overview={null} openSource={() => setSourceOpen(true)}/> : <section className="panel"><Empty title={corpsError ? 'Список корпораций недоступен' : 'Корпорация не подключена'} description={corpsError ? 'Проверьте соединение или права и повторите попытку.' : session.user.is_admin ? 'Привяжите персонажа, затем авторизуйте его как корпоративный источник ESI.' : 'Обратитесь к администратору за доступом к корпоративным разделам.'} action={!corpsError && session.user.is_admin && <button className="button button-primary" onClick={() => setSourceOpen(true)}><Plus size={15}/> Подключить источник</button>}/></section>}
+        </>}
+      </div>
+    </main>
+    {sourceOpen && <SourceModal session={session} startAuth={startAuth} onClose={() => setSourceOpen(false)} notify={notify}/>}
+  </div>
   return <>{body}{toast && <div className={`toast toast-${toast.kind}`} role="status">{toast.kind === 'error' ? <AlertCircle size={17}/> : <Check size={17}/>}<span>{toast.message}</span><button onClick={() => setToast(null)} aria-label="Закрыть уведомление"><X size={15}/></button></div>}</>
 }
 

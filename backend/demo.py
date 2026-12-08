@@ -102,6 +102,8 @@ def seed(db: Database) -> None:
             _record(conn, CORP_ID, 'transactions', f"{item['division']}:{item['transaction_id']}", item, now)
         # A second corporation has intentionally different data, useful to test isolation.
         _record(conn, LOGISTICS_ID, 'wallets', 1, {'division': 1, 'balance': 1250000000}, now)
+        conn.execute('UPDATE sync_states SET last_snapshot_count=(SELECT COUNT(*) FROM records r '
+                     'WHERE r.corporation_id=sync_states.corporation_id AND r.module=sync_states.module)')
         conn.execute('INSERT INTO role_assignments(user_id,role_id,corporation_id) VALUES(?,?,?)', ('demo-other', 'member', CORP_ID))
         conn.executemany('INSERT INTO events(corporation_id,module,kind,record_id,revision,description,created_at,delivery_state) VALUES(?,?,?,?,?,?,?,?)', [
             (CORP_ID, 'members', 'joined', str(MEMBERS[7][0]), 1, 'Soren Vahl добавлен в состав', now - 3600, 'demo'),

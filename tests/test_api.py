@@ -23,6 +23,7 @@ def test_demo_four_sections_and_roster_are_distinct_from_linked_accounts(admin):
         r = admin.get(f'/api/corporations/{demo.CORP_ID}/records/{module}')
         assert r.status_code == 200 and len(r.json()['items']) == count
         assert r.json()['state']['last_success']
+        assert r.json()['state']['last_snapshot_count'] == count
     other = admin.get(f'/api/corporations/{demo.LOGISTICS_ID}/records/members').json()['items']
     assert len(other) == 4
     assert set(x['id'] for x in other).isdisjoint(x['id'] for x in admin.get(f'/api/corporations/{demo.CORP_ID}/records/members').json()['items'])
@@ -119,7 +120,9 @@ def test_contract_archive_does_not_depend_on_second_precision(admin, demo_app, m
     sync.apply_snapshot(demo_app.state.db, demo_app.state.settings, demo.CORP_ID, 'contracts', 1, first)
     sync.apply_snapshot(demo_app.state.db, demo_app.state.settings, demo.CORP_ID, 'contracts', 1,
                         {'7002': {'contract_id': 7002, 'status': 'in_progress'}})
-    items = {item['contract_id']: item for item in admin.get(f'/api/corporations/{demo.CORP_ID}/records/contracts').json()['items']}
+    payload = admin.get(f'/api/corporations/{demo.CORP_ID}/records/contracts').json()
+    items = {item['contract_id']: item for item in payload['items']}
+    assert payload['state']['last_snapshot_count'] == 1
     assert items[7001]['_archived'] is True
     assert items[7002]['_archived'] is False
     # If ESI returns it again, it becomes current even within that same second.
