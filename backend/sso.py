@@ -67,7 +67,35 @@ class OwnerMismatch(ExternalError):
     """A transferred or legacy character must not access a prior site account."""
 
 
-def request_json(method: str, url: str, *, headers=None, params=None, data=None, json_body=None):
+def _esi_403_hint(response: httpx.Response) -> str:
+    """Allowlisted clues only; an ESI error can itself contain a token or URL.
+
+    Current OpenAPI specifies a free-form `error` and optional details; older
+    responses may contain `sso_status`. Do not copy free-form values verbatim:
+    exact matching and a bounded numeric status prevent arbitrary upstream
+    content from entering our database or UI.
+    """
+    unknown = 'Дополнительный признак причины 403 не распознан.'
+    try:
+        content_type = response.headers.get('Content-Type', '').split(';', 1)[0].strip().lower()
+        if content_type != 'application/json' or len(response.content) > 4096:
+            return unknown
+        body = json.loads(response.content)
+        if not isinstance(body, dict):
+            return unknown
+        hints = []
+        if body.get('error') == 'Character does not have required role(s)':
+            hints.append('В ответе ESI указано отсутствие требуемой роли; причина расхождения с игрой не установлена.')
+        sso_status = body.get('sso_status')
+        if type(sso_status) is int and 100 <= sso_status <= 599:
+            hints.append(f'В ответе ESI указан sso_status={sso_status}; его причина не установлена.')
+        return ' '.join(hints) if hints else unknown
+    except (ValueError, UnicodeError, RecursionError):
+        return unknown
+
+
+def request_json(method: str, url: str, *, headers=None, params=None, data=None, json_body=None,
+                 esi_auth_request: bool = False):
     # Only callers below supply fixed service hosts; never accept a URL from the browser.
     try:
         response = httpx.request(method, url, headers=headers, params=params, data=data, json=json_body,
@@ -82,8 +110,12 @@ def request_json(method: str, url: str, *, headers=None, params=None, data=None,
         raise ExternalError('Сервис EVE ограничил частоту запросов. Повторим позже.', status=429,
                             retry_after=wait, http_status=response.status_code)
     if response.status_code in (401, 403):
-        raise ExternalError('Нет доступа: проверьте авторизацию, scope и игровую роль персонажа.',
-                            status=response.status_code, http_status=response.status_code)
+        message = 'Нет доступа: проверьте авторизацию, scope и игровую роль персонажа.'
+        # Only authenticated ESI 403s are classified, never SSO responses or
+        # arbitrary bodies. The clue has no effect on retries or source choice.
+        if response.status_code == 403 and esi_auth_request:
+            message = 'ESI отклонил запрос; по одному HTTP 403 причина не установлена. ' + _esi_403_hint(response)
+        raise ExternalError(message, status=response.status_code, http_status=response.status_code)
     if response.status_code >= 400 or response.status_code < 200 or response.status_code >= 300:
         raise ExternalError('Сервис EVE вернул ошибку. Данные не обновлены.',
                             status=response.status_code, http_status=response.status_code)
@@ -210,7 +242,8 @@ def esi_get(settings: Settings, path: str, token: str | None = None, params: dic
                'Accept': 'application/json'}
     if token:
         headers['Authorization'] = 'Bearer ' + token
-    return request_json('GET', ESI_BASE + path, headers=headers, params=params)
+    return request_json('GET', ESI_BASE + path, headers=headers, params=params,
+                        esi_auth_request=bool(token))
 
 
 def esi_names(settings: Settings, ids: list[int]) -> dict[int, str]:

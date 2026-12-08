@@ -12,6 +12,8 @@ from pathlib import Path
 import pyotp
 from cryptography.fernet import Fernet
 
+from backend.constants import APP_BUILD
+
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -56,7 +58,7 @@ def test_launcher_requires_dotenv_and_ignores_the_obsolete_mode_setting(tmp_path
     (tmp_path / '.env').write_text(env_text(APP_MODE='demo'), encoding='utf-8')
     result = run_check(launcher, env={'APP_MODE': 'live'})
     assert result.returncode == 0, result.stderr
-    assert 'korpus-live-only-1' in result.stdout
+    assert APP_BUILD in result.stdout
     # Ignoring the old value never fills in absent live credentials.
     (tmp_path / '.env').write_text('APP_MODE=demo\n', encoding='utf-8')
     result = run_check(launcher)

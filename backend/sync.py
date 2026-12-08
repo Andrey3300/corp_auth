@@ -297,7 +297,8 @@ def apply_snapshot(db: Database, settings: Settings, corp_id: int, module: str, 
         conn.execute('INSERT INTO sync_states(corporation_id,module,status,last_success,next_allowed_at,last_error,source_character_id,complete,revision,last_snapshot_count) '
                      'VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(corporation_id,module) DO UPDATE SET status=excluded.status,last_success=excluded.last_success,'
                      'next_allowed_at=excluded.next_allowed_at,last_error=excluded.last_error,source_character_id=excluded.source_character_id,'
-                     'complete=excluded.complete,revision=excluded.revision,last_snapshot_count=excluded.last_snapshot_count,retry_source_after=NULL',
+                     'complete=excluded.complete,revision=excluded.revision,last_snapshot_count=excluded.last_snapshot_count,'
+                     'retry_source_after=NULL,last_error_at=NULL',
                      (corp_id, module, status, now, max(math.ceil(time.time()) + MODULE_TTL[module], cache_until), warning or None, source_id, int(complete), revision, len(records)))
 
 
@@ -305,10 +306,10 @@ def _record_error(db: Database, corp_id: int, module: str, message: str, retry_a
                   status: str = 'error', retry_source_after: int | None = None) -> None:
     now = int(time.time())
     with db.connection() as conn:
-        conn.execute('INSERT INTO sync_states(corporation_id,module,status,next_allowed_at,last_error,complete,revision,retry_source_after) VALUES(?,?,?,?,?,0,0,?) '
+        conn.execute('INSERT INTO sync_states(corporation_id,module,status,next_allowed_at,last_error,complete,revision,retry_source_after,last_error_at) VALUES(?,?,?,?,?,0,0,?,?) '
                      'ON CONFLICT(corporation_id,module) DO UPDATE SET status=excluded.status,next_allowed_at=excluded.next_allowed_at,'
-                     'last_error=excluded.last_error,retry_source_after=excluded.retry_source_after',
-                     (corp_id, module, status, now + max(60, retry_after), message[:500], retry_source_after))
+                     'last_error=excluded.last_error,retry_source_after=excluded.retry_source_after,last_error_at=excluded.last_error_at',
+                     (corp_id, module, status, now + max(60, retry_after), message[:500], retry_source_after, now))
 
 
 def sync_module(db: Database, settings: Settings, corp_id: int, module: str) -> str:
@@ -339,8 +340,11 @@ def sync_module(db: Database, settings: Settings, corp_id: int, module: str) -> 
             index = candidates.index(state['retry_source_after']) + 1
             candidates = candidates[index:] + candidates[:index]
         with db.connection() as conn:
-            conn.execute("INSERT INTO sync_states(corporation_id,module,status,complete,revision) VALUES(?,?,'running',0,0) "
-                         "ON CONFLICT(corporation_id,module) DO UPDATE SET status='running',last_error=NULL", (corp_id, module))
+            # Start of this module's synchronization with its source candidates,
+            # not proof that an ESI call occurred: SSO/local checks can fail first.
+            conn.execute("INSERT INTO sync_states(corporation_id,module,status,complete,revision,last_attempt_at) VALUES(?,?,'running',0,0,?) "
+                         "ON CONFLICT(corporation_id,module) DO UPDATE SET status='running',last_error=NULL,"
+                         "last_attempt_at=excluded.last_attempt_at,last_error_at=NULL", (corp_id, module, int(time.time())))
         last_error = None
         last_stage, last_source, retry_source_after = '', None, None
         for source_id in candidates:
@@ -371,6 +375,10 @@ def sync_module(db: Database, settings: Settings, corp_id: int, module: str) -> 
             # HTTP status is distinct from local 401/403 classifications.
             http_status = f', HTTP {last_error.http_status}' if last_error.http_status is not None else ''
             message = f'{last_stage} (источник #{last_source}{http_status}): {last_error.message}'
+            if last_stage == 'Получение данных ESI' and last_error.http_status == 403:
+                # refresh_source returned only after checking these claims; this
+                # does not establish the character's current corporation or roles.
+                message += ' Подпись, персонаж, владелец и scope токена прошли локальную проверку; роль и членство она не подтверждает.'
             if retry_source_after is not None and len(candidates) > 1:
                 message += ' Резервный источник будет проверен после истечения кеша.'
             delay = max(last_error.retry_after or 900, last_error.cache_until - int(time.time()))
