@@ -393,20 +393,6 @@ def sync_module(db: Database, settings: Settings, corp_id: int, module: str) -> 
 
 
 def sync_corporation(db: Database, settings: Settings, corp_id: int) -> None:
-    if settings.demo:
-        now = int(time.time())
-        with db.connection() as conn:
-            # Fictional contracts remain in the simulated current snapshot, not the archive.
-            rows = conn.execute("SELECT record_id,data FROM records WHERE corporation_id=? AND module='contracts'", (corp_id,)).fetchall()
-            for row in rows:
-                item = json.loads(row['data'])
-                item['_archived'] = False
-                conn.execute("UPDATE records SET data=?,observed_at=? WHERE corporation_id=? AND module='contracts' AND record_id=?",
-                             (dump(item), now, corp_id, row['record_id']))
-            conn.execute('UPDATE sync_states SET last_success=?,next_allowed_at=?,last_snapshot_count='
-                         '(SELECT COUNT(*) FROM records r WHERE r.corporation_id=sync_states.corporation_id AND r.module=sync_states.module) '
-                         'WHERE corporation_id=?', (now, now, corp_id))
-        return
     for module in MODULE_SCOPES:
         if sync_module(db, settings, corp_id, module) == 'rate_limited':
             break
@@ -436,8 +422,6 @@ def _discord_paused(conn) -> bool:
 
 def send_discord(settings: Settings, text: str) -> tuple[str, str, int]:
     """Return state, safe message, and a recommended global pause in seconds."""
-    if settings.demo:
-        return 'demo', 'Демонстрация: реальное сообщение не отправлено.', 0
     if not settings.discord_bot_token or not settings.discord_channel_id:
         return 'not_configured', 'Discord ещё не настроен.', 0
     import httpx
@@ -469,7 +453,7 @@ def send_discord(settings: Settings, text: str) -> tuple[str, str, int]:
 
 
 def test_discord(db: Database, settings: Settings, text: str) -> tuple[str, str]:
-    if settings.demo or not settings.discord_bot_token or not settings.discord_channel_id:
+    if not settings.discord_bot_token or not settings.discord_channel_id:
         state, message, _ = send_discord(settings, text)
         return state, message
     if not _DISCORD_LOCK.acquire(blocking=False):
@@ -488,7 +472,7 @@ def test_discord(db: Database, settings: Settings, text: str) -> tuple[str, str]
 
 
 def deliver_pending(db: Database, settings: Settings) -> None:
-    if not settings.discord_bot_token or not settings.discord_channel_id or settings.demo:
+    if not settings.discord_bot_token or not settings.discord_channel_id:
         return
     # Manual and worker syncs can finish concurrently; never send parallel bursts.
     if not _DISCORD_LOCK.acquire(blocking=False):

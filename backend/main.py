@@ -16,9 +16,10 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
-from . import demo, sso, sync
+from . import sso, sync
+from .build import frontend_build_error
 from .config import ROOT, Settings
-from .constants import MODULE_PERMISSIONS, MODULE_SCOPES, PERMISSIONS
+from .constants import APP_BUILD, MODULE_PERMISSIONS, MODULE_SCOPES, PERMISSIONS
 from .db import Database, audit, dump
 from .security import (FLOW_COOKIE, SESSION_COOKIE, Principal, create_session, csrf_for,
                        get_principal, permissions_for, require_admin, require_csrf, require_permission, set_cookie, verify_mfa)
@@ -31,10 +32,6 @@ class AuthStart(BaseModel):
 
 class MFAInput(BaseModel):
     code: str = Field(min_length=6, max_length=6)
-
-
-class DemoLink(BaseModel):
-    character_id: int | None = None
 
 
 class AccessInput(BaseModel):
@@ -69,7 +66,7 @@ def character_dict(row) -> dict:
 
 def session_payload(request: Request, principal: Principal | None) -> dict:
     settings: Settings = request.app.state.settings
-    result = {'mode': settings.mode, 'sso_configured': settings.sso_configured,
+    result = {'mode': settings.mode, 'build': APP_BUILD, 'sso_configured': settings.sso_configured,
               'authenticated': bool(principal), 'user': None, 'characters': [], 'csrf': None}
     if not principal:
         return result
@@ -105,19 +102,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     db = Database(settings.database_path)
     db.initialize()
     with db.connection() as conn:
-        marker = conn.execute("SELECT value FROM app_metadata WHERE key='mode'").fetchone()
-        if marker and marker['value'] != settings.mode:
-            raise RuntimeError('Эта база создана для другого режима. Используйте отдельные базы demo и live.')
-        conn.execute("INSERT OR IGNORE INTO app_metadata(key,value) VALUES('mode',?)", (settings.mode,))
+        # Keep the legacy marker to reject incompatible databases on later starts.
+        conn.execute("INSERT OR IGNORE INTO app_metadata(key,value) VALUES('mode','live')")
         if not conn.execute("SELECT 1 FROM app_metadata WHERE key='owner_binding_v1'").fetchone():
-            if not settings.demo:
-                # Sessions from an older build cannot prove character ownership.
-                conn.execute('DELETE FROM sessions')
-                conn.execute("UPDATE sources SET state='reauthorize',last_error='Необходимо подтвердить владельца персонажа.' "
-                             "WHERE character_id IN (SELECT id FROM characters WHERE owner_hash IS NULL OR owner_hash='')")
+            # Sessions from an older build cannot prove character ownership.
+            conn.execute('DELETE FROM sessions')
+            conn.execute("UPDATE sources SET state='reauthorize',last_error='Необходимо подтвердить владельца персонажа.' "
+                         "WHERE character_id IN (SELECT id FROM characters WHERE owner_hash IS NULL OR owner_hash='')")
             conn.execute("INSERT INTO app_metadata(key,value) VALUES('owner_binding_v1','1')")
-    if settings.demo:
-        demo.seed(db)
     with db.connection() as conn:
         conn.execute("UPDATE events SET delivery_state='uncertain', delivery_error='Доставка прервалась при перезапуске; автоматический повтор отключён.' WHERE delivery_state='sending'")
     stop = threading.Event()
@@ -141,7 +133,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         thread = None
-        if settings.start_worker and not settings.demo:
+        if settings.start_worker:
             thread = threading.Thread(target=worker, name='esi-sync', daemon=True)
             thread.start()
         yield
@@ -166,12 +158,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 request.scope['query_string'] = b''
         response.headers['X-Content-Type-Options'] = 'nosniff'
         response.headers['Referrer-Policy'] = 'no-referrer'
-        csp = "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; img-src 'self' data:"
-        if not settings.demo:
-            # Live can also be exposed through a tunnel without the Caddy proxy.
-            # Keep demo embeddable for local previews, but never frame live pages.
-            csp += "; frame-ancestors 'none'"
-            response.headers['X-Frame-Options'] = 'DENY'
+        csp = "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; img-src 'self' data:; frame-ancestors 'none'"
+        # The application may be exposed through a tunnel without Caddy.
+        response.headers['X-Frame-Options'] = 'DENY'
+        response.headers['X-Korpus-Build'] = APP_BUILD
         response.headers['Content-Security-Policy'] = csp
         response.headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=()'
         if settings.secure_cookie:
@@ -181,19 +171,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get('/api/health')
     def health():
-        return {'ok': True, 'mode': settings.mode}
+        return {'ok': True, 'mode': settings.mode, 'build': APP_BUILD}
 
     @app.get('/api/session')
     def get_session(request: Request):
         return session_payload(request, get_principal(request, required=False))
-
-    @app.post('/api/demo/login')
-    def demo_login():
-        if not settings.demo:
-            raise HTTPException(404, 'Недоступно')
-        response = JSONResponse({'ok': True})
-        create_session(db, settings, response, demo.DEMO_USER)
-        return response
 
     @app.post('/api/auth/logout')
     def logout(request: Request):
@@ -216,7 +198,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post('/api/auth/start')
     def auth_start(payload: AuthStart, request: Request):
         if not settings.sso_configured:
-            raise HTTPException(503, 'Настройте EVE SSO на сервере. В демо-режиме реальная авторизация отключена.')
+            raise HTTPException(503, 'Настройте EVE SSO на сервере.')
         if payload.purpose not in ('login', 'link', 'source'):
             raise HTTPException(400, 'Неизвестный тип авторизации')
         principal = get_principal(request, required=payload.purpose != 'login')
@@ -444,28 +426,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         tasks.add_task(sync.sync_corporation, db, settings, corp_id)
         return {'ok': True, 'message': 'Синхронизация запущена; интервалы кеша ESI соблюдаются.'}
 
-    @app.post('/api/demo/link')
-    def demo_link(payload: DemoLink, request: Request):
-        principal = get_principal(request)
-        require_csrf(request, principal)
-        if not settings.demo:
-            raise HTTPException(404, 'Недоступно')
-        candidates = demo.MEMBERS + demo.LOGISTICS_MEMBERS
-        with db.connection() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            attached = {r['id'] for r in conn.execute('SELECT id FROM characters').fetchall()}
-            selected = next(((cid, name) for cid, name in candidates if cid not in attached and
-                             (payload.character_id is None or payload.character_id == cid)), None)
-            if not selected:
-                raise HTTPException(409, 'Персонаж уже привязан или демонстрационный список закончился')
-            cid, name = selected
-            corp_id = demo.CORP_ID if cid in dict(demo.MEMBERS) else demo.LOGISTICS_ID
-            corp_name = 'Aurora Expedition' if corp_id == demo.CORP_ID else 'Aurora Logistics'
-            conn.execute('INSERT INTO characters(id,user_id,name,corporation_id,corporation_name,is_primary,created_at) VALUES(?,?,?,?,?,0,?)',
-                         (cid, principal.user_id, name, corp_id, corp_name, int(time.time())))
-            audit(conn, principal.user_id, 'demo.character_linked', f'character={cid}')
-        return {'ok': True, 'name': name}
-
     @app.post('/api/me/characters/{char_id}/primary')
     def set_primary(char_id: int, request: Request):
         valid_id(char_id)
@@ -494,7 +454,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             char = conn.execute('SELECT * FROM characters WHERE id=? AND user_id=?', (char_id, principal.user_id)).fetchone()
             if not char:
                 raise HTTPException(404, 'Персонаж не найден')
-            if not settings.demo and str(char_id) == settings.admin_character_id:
+            if str(char_id) == settings.admin_character_id:
                 raise HTTPException(409, 'Нельзя отвязать назначенного администратора без изменения серверной конфигурации')
             count = conn.execute('SELECT COUNT(*) AS n FROM characters WHERE user_id=?', (principal.user_id,)).fetchone()['n']
             if count <= 1:
@@ -660,13 +620,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # API typos must never receive the HTML app.
         if path == 'api' or path.startswith('api/'):
             raise HTTPException(404, 'Не найдено')
+        build_error = frontend_build_error(dist)
+        if build_error:
+            return JSONResponse({'message': build_error}, status_code=503)
         candidate = (dist / path).resolve()
-        if dist.exists() and candidate.is_relative_to(dist.resolve()) and candidate.is_file():
+        if candidate.is_relative_to(dist.resolve()) and candidate.is_file():
             return FileResponse(candidate)
-        index = dist / 'index.html'
-        if index.exists():
-            return FileResponse(index)
-        return JSONResponse({'message': 'Интерфейс не собран. Выполните npm ci && npm run build в frontend/.'}, status_code=503)
+        return FileResponse(dist / 'index.html')
 
     return app
 

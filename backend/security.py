@@ -37,7 +37,7 @@ def create_session(db: Database, settings: Settings, response: Response, user_id
     now = int(time.time())
     with db.connection() as conn:
         conn.execute('INSERT INTO sessions(id_hash,user_id,expires_at,mfa_at) VALUES(?,?,?,?)',
-                     (digest(token), user_id, now + SESSION_SECONDS, now if settings.demo else None))
+                     (digest(token), user_id, now + SESSION_SECONDS, None))
         audit(conn, user_id, 'session.login')
     set_cookie(response, SESSION_COOKIE, token, settings, max_age=SESSION_SECONDS)
 
@@ -67,11 +67,8 @@ def get_principal(request: Request, required: bool = True) -> Principal | None:
             if required:
                 raise HTTPException(401, 'Сессия истекла. Войдите снова')
             return None
-        if settings.demo:
-            is_admin = row['user_id'] == 'demo-user'
-        else:
-            is_admin = bool(conn.execute('SELECT 1 FROM characters WHERE user_id=? AND id=?',
-                                         (row['user_id'], int(settings.admin_character_id))).fetchone())
+        is_admin = bool(conn.execute('SELECT 1 FROM characters WHERE user_id=? AND id=?',
+                                     (row['user_id'], int(settings.admin_character_id))).fetchone())
     return Principal(row['user_id'], session_hash, token, is_admin,
                      bool(row['mfa_at'] and int(row['mfa_at']) >= now - MFA_SECONDS))
 
@@ -113,7 +110,7 @@ def require_permission(request: Request, principal: Principal, corp_id: int, per
 
 
 def verify_mfa(db: Database, settings: Settings, principal: Principal, code: str) -> None:
-    if not principal.is_admin or settings.demo:
+    if not principal.is_admin:
         raise HTTPException(403, 'Подтверждение недоступно')
     now = int(time.time())
     if len(code) != 6 or not code.isdigit():

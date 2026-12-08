@@ -1,14 +1,14 @@
 """Start one loopback-only live instance using the local .env file.
 
-The HTTPS proxy is started separately. This launcher deliberately ignores
-inherited settings so a previous PowerShell demo session cannot publish demo
-mode or disable the worker by accident.
+The HTTPS proxy is started separately. This launcher ignores inherited settings
+so another PowerShell session cannot change the database or disable the worker.
 """
 from __future__ import annotations
 
 import argparse
 import ipaddress
 import os
+import socket
 import sys
 from pathlib import Path
 from urllib.parse import urlparse
@@ -36,6 +36,8 @@ def port_number(value: str) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description='Start the HTTPS-backed Korpus live instance.')
     parser.add_argument('--check', action='store_true', help='Validate local settings without starting the server')
+    parser.add_argument('--require-existing-db', action='store_true',
+                        help='Refuse to start if the configured database file is missing')
     parser.add_argument('--port', type=port_number, default=3000,
                         help='Loopback port for the backend (default: 3000; use 8000 for an older Caddy config)')
     args = parser.parse_args()
@@ -43,14 +45,21 @@ def main() -> int:
         print('Нет файла .env. Настройте его по WINDOWS_PUBLIC.md.', file=sys.stderr)
         return 1
 
+    # Resolve relative DATABASE_PATH values from the project root for both
+    # --check and server startup, regardless of the caller's working directory.
+    os.chdir(ROOT)
     # backend.config loads ROOT/.env on import, without overriding environment.
     # Clear every setting used by it first; changes affect only this child process.
     for key in APP_ENV_KEYS:
         os.environ.pop(key, None)
     sys.path.insert(0, str(ROOT))
     try:
+        from backend.build import frontend_build_error
         from backend.config import Settings
+        from backend.constants import APP_BUILD
+        from backend.db import check_existing_database
         settings = Settings.from_env()
+        database_exists = check_existing_database(settings.database_path)
     except RuntimeError as exc:
         print(f'Не запущено: {exc}', file=sys.stderr)
         return 1
@@ -58,9 +67,6 @@ def main() -> int:
         print('Не удалось прочитать настройки .env.', file=sys.stderr)
         return 1
 
-    if settings.demo:
-        print('Не запущено: для публикации установите APP_MODE=live в .env.', file=sys.stderr)
-        return 1
     if not settings.start_worker or os.getenv('ALLOW_INSECURE_LOCAL') == '1':
         print('Не запущено: уберите DISABLE_WORKER=1 и ALLOW_INSECURE_LOCAL=1 из .env.', file=sys.stderr)
         return 1
@@ -82,12 +88,29 @@ def main() -> int:
         print('Не запущено: PUBLIC_BASE_URL должен быть публичным HTTPS-доменом на порту 443.', file=sys.stderr)
         return 1
 
+    build_error = frontend_build_error(ROOT / 'frontend' / 'dist')
+    if build_error:
+        print(f'Не запущено: {build_error}', file=sys.stderr)
+        return 1
+    if not database_exists:
+        if args.require_existing_db:
+            print('Не запущено: указанная live-база не найдена. Проверьте сохранённую базу и DATABASE_PATH в .env.', file=sys.stderr)
+            return 1
+        print('Внимание: live-база не найдена; при запуске будет создана новая пустая база.', file=sys.stderr)
+
     if args.check:
-        print('Настройки live/HTTPS прошли проверку. Порт, туннель, DNS, сертификат, CCP SSO и ESI этой командой не проверяются.')
+        print(f'Настройки live/HTTPS и интерфейс {APP_BUILD} прошли проверку. База: {"найдена" if database_exists else "не найдена"}. Порт, туннель, DNS, сертификат, CCP SSO и ESI этой командой не проверяются.')
         return 0
 
-    os.chdir(ROOT)
-    print(f'Запуск live-приложения только на 127.0.0.1:{args.port}; для доступа нужен HTTPS-прокси.', flush=True)
+    # Warn clearly if an old server is still listening. Uvicorn repeats the
+    # actual bind and remains the authority if the port changes after this check.
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(('127.0.0.1', args.port))
+    except OSError:
+        print(f'Не запущено: порт 127.0.0.1:{args.port} занят или недоступен. Остановите только старый экземпляр КОРПУСА и проверьте порт.', file=sys.stderr)
+        return 1
+    print(f'Запуск {APP_BUILD} только на 127.0.0.1:{args.port}; для доступа нужен HTTPS-прокси.', flush=True)
     import uvicorn
     uvicorn.run('backend.main:app', host='127.0.0.1', port=args.port, workers=1, access_log=False)
     return 0

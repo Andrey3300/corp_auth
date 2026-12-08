@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -19,6 +21,9 @@ def copy_launcher_and_backend(tmp_path):
     target = tmp_path / 'deploy' / 'windows'
     target.mkdir(parents=True)
     shutil.copy2(ROOT / 'deploy' / 'windows' / 'run_live.py', target / 'run_live.py')
+    dist = tmp_path / 'frontend' / 'dist'
+    dist.mkdir(parents=True)
+    shutil.copy2(ROOT / 'frontend' / 'index.html', dist / 'index.html')
     return target / 'run_live.py'
 
 
@@ -43,16 +48,23 @@ def env_text(**overrides):
     return ''.join(f'{key}={value}\n' for key, value in values.items())
 
 
-def test_launcher_requires_dotenv_and_does_not_publish_demo(tmp_path):
+def test_launcher_requires_dotenv_and_ignores_the_obsolete_mode_setting(tmp_path):
     launcher = copy_launcher_and_backend(tmp_path)
     assert run_check(launcher).returncode != 0
+    # An old APP_MODE value cannot select a different app; valid live settings
+    # still work without forcing the user to edit a preserved .env.
     (tmp_path / '.env').write_text(env_text(APP_MODE='demo'), encoding='utf-8')
     result = run_check(launcher, env={'APP_MODE': 'live'})
+    assert result.returncode == 0, result.stderr
+    assert 'korpus-live-only-1' in result.stdout
+    # Ignoring the old value never fills in absent live credentials.
+    (tmp_path / '.env').write_text('APP_MODE=demo\n', encoding='utf-8')
+    result = run_check(launcher)
     assert result.returncode != 0
-    assert 'APP_MODE=live' in result.stderr
+    assert 'EVE_TOKEN_KEY' in result.stderr
 
 
-def test_launcher_uses_dotenv_not_inherited_demo_or_worker_flags(tmp_path):
+def test_launcher_uses_dotenv_not_inherited_settings_or_worker_flags(tmp_path):
     launcher = copy_launcher_and_backend(tmp_path)
     text = env_text()
     (tmp_path / '.env').write_text(text, encoding='utf-8')
@@ -119,3 +131,62 @@ def test_launcher_refuses_insecure_or_local_config_and_disabled_worker(tmp_path)
         (tmp_path / '.env').write_text(env_text(**values), encoding='utf-8')
         result = run_check(launcher)
         assert result.returncode != 0, values
+
+
+def test_launcher_detects_missing_old_or_matching_frontend(tmp_path):
+    launcher = copy_launcher_and_backend(tmp_path)
+    (tmp_path / '.env').write_text(env_text(), encoding='utf-8')
+    index = tmp_path / 'frontend' / 'dist' / 'index.html'
+    index.unlink()
+    result = run_check(launcher)
+    assert result.returncode != 0 and 'Интерфейс не собран' in result.stderr
+    index.write_text('<html>old frontend</html>', encoding='utf-8')
+    result = run_check(launcher)
+    assert result.returncode != 0 and 'другой версии' in result.stderr
+    shutil.copy2(ROOT / 'frontend' / 'index.html', index)
+    assert run_check(launcher).returncode == 0
+
+
+def test_launcher_requires_the_existing_live_database_for_updates(tmp_path):
+    launcher = copy_launcher_and_backend(tmp_path)
+    (tmp_path / '.env').write_text(env_text(DATABASE_PATH='data/live.sqlite3'), encoding='utf-8')
+    result = run_check(launcher, args=('--require-existing-db',))
+    assert result.returncode != 0 and 'база не найдена' in result.stderr
+    path = tmp_path / 'data' / 'live.sqlite3'
+    assert not path.exists()  # The preflight does not create or replace a database.
+    path.parent.mkdir()
+    with sqlite3.connect(path) as conn:
+        conn.execute('CREATE TABLE app_metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        conn.execute("INSERT INTO app_metadata VALUES('mode','live')")
+    result = run_check(launcher, args=('--require-existing-db',))
+    assert result.returncode == 0, result.stderr
+    assert 'База: найдена' in result.stdout
+
+
+def test_launcher_rejects_old_demo_database_without_changing_it(tmp_path):
+    launcher = copy_launcher_and_backend(tmp_path)
+    (tmp_path / '.env').write_text(env_text(DATABASE_PATH='saved.sqlite3'), encoding='utf-8')
+    path = tmp_path / 'saved.sqlite3'
+    with sqlite3.connect(path) as conn:
+        conn.execute('CREATE TABLE app_metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        conn.execute("INSERT INTO app_metadata VALUES('mode','demo')")
+    before = path.read_bytes()
+    result = run_check(launcher, args=('--require-existing-db',))
+    assert result.returncode != 0 and 'не live-база' in result.stderr
+    assert path.read_bytes() == before
+
+
+def test_launcher_refuses_a_port_already_served_by_an_old_process(tmp_path):
+    launcher = copy_launcher_and_backend(tmp_path)
+    (tmp_path / '.env').write_text(env_text(), encoding='utf-8')
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        result = subprocess.run([sys.executable, str(launcher), '--port', str(port)], cwd=tmp_path,
+                                env=dict(os.environ), capture_output=True, text=True, timeout=20)
+        assert result.returncode != 0
+        assert 'занят или недоступен' in result.stderr
+        assert 'старый экземпляр' in result.stderr
+        # The launcher did not stop the process that already owns the port.
+        assert listener.getsockname()[1] == port

@@ -148,7 +148,7 @@ def test_esi_read_only_whitelist_and_429(monkeypatch, live_app):
 def test_discord_delivery_is_idempotent_and_uncertain_is_not_retried(live_app, monkeypatch):
     _corp_and_sources(live_app)
     db = live_app.state.db
-    settings = make_settings(live_app.state.settings.database_path, mode='live', bot_token='bot-secret', channel_id='123')
+    settings = make_settings(live_app.state.settings.database_path, bot_token='bot-secret', channel_id='123')
     first = {'1': {'id': 1, 'name': 'Alice'}}
     sync.apply_snapshot(db, settings, 1001, 'members', 101, first)
     sync.apply_snapshot(db, settings, 1001, 'members', 101, {**first, '2': {'id': 2, 'name': 'Bob'}})
@@ -231,7 +231,7 @@ def test_paginated_snapshot_retries_if_cache_expires_before_last_page(live_app, 
 def test_discord_rate_limit_keeps_unsent_event_and_pauses_all_senders(live_app, monkeypatch):
     _corp_and_sources(live_app)
     db = live_app.state.db
-    settings = make_settings(live_app.state.settings.database_path, mode='live', bot_token='test-bot', channel_id='123')
+    settings = make_settings(live_app.state.settings.database_path, bot_token='test-bot', channel_id='123')
     sync.apply_snapshot(db, settings, 1001, 'members', 101, {'1': {'id': 1, 'name': 'A'}})
     sync.apply_snapshot(db, settings, 1001, 'members', 101, {
         '1': {'id': 1, 'name': 'A'}, '2': {'id': 2, 'name': 'B'}, '3': {'id': 3, 'name': 'C'}})
@@ -272,7 +272,7 @@ def test_discord_rate_limit_keeps_unsent_event_and_pauses_all_senders(live_app, 
 def test_discord_error_stops_queue_without_retrying_ambiguous_message(live_app, monkeypatch):
     _corp_and_sources(live_app)
     db = live_app.state.db
-    settings = make_settings(live_app.state.settings.database_path, mode='live', bot_token='test-bot', channel_id='123')
+    settings = make_settings(live_app.state.settings.database_path, bot_token='test-bot', channel_id='123')
     sync.apply_snapshot(db, settings, 1001, 'members', 101, {'1': {'id': 1, 'name': 'A'}})
     sync.apply_snapshot(db, settings, 1001, 'members', 101, {
         '1': {'id': 1, 'name': 'A'}, '2': {'id': 2, 'name': 'B'}, '3': {'id': 3, 'name': 'C'}})

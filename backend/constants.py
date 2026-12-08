@@ -1,3 +1,6 @@
+# Shared with frontend/src/backendCompatibility.js; identifies the running build.
+APP_BUILD = 'korpus-live-only-1'
+
 MEMBERS_SCOPE = 'esi-corporations.read_corporation_membership.v1'
 CONTRACTS_SCOPE = 'esi-contracts.read_corporation_contracts.v1'
 STRUCTURES_SCOPE = 'esi-corporations.read_structures.v1'

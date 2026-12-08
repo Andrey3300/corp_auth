@@ -140,6 +140,39 @@ CREATE TABLE IF NOT EXISTS mfa_used_codes (
 '''
 
 
+def assert_live_database(conn: sqlite3.Connection) -> None:
+    """Reject old fictional databases before any schema change or data read."""
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('app_metadata','users')"
+    )}
+    marker = conn.execute("SELECT value FROM app_metadata WHERE key='mode'").fetchone() if 'app_metadata' in tables else None
+    # A previous build always marked its databases. Also protect unmarked legacy
+    # test databases: live user IDs are generated UUIDs, never this old seed ID.
+    old_seed = conn.execute("SELECT 1 FROM users WHERE id='demo-user'").fetchone() if 'users' in tables else None
+    if (marker and marker[0] != 'live') or old_seed:
+        raise RuntimeError('Выбрана не live-база или база прежнего демонстрационного режима. Укажите существующую live-базу в DATABASE_PATH; не удаляйте и не перезаписывайте файлы базы.')
+
+
+def check_existing_database(path: str) -> bool:
+    """Inspect an existing database without creating or changing it."""
+    if path == ':memory:':
+        return False
+    db_path = Path(path)
+    if not db_path.exists():
+        return False
+    if not db_path.is_file():
+        raise RuntimeError('DATABASE_PATH указывает не на файл базы данных.')
+    try:
+        conn = sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)
+        try:
+            assert_live_database(conn)
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise RuntimeError('Не удалось прочитать существующую базу. Проверьте DATABASE_PATH и права доступа.') from exc
+    return True
+
+
 class Database:
     def __init__(self, path: str):
         self.path = path
@@ -163,6 +196,8 @@ class Database:
 
     def initialize(self):
         with self.connection() as conn:
+            # Check before CREATE/ALTER, WAL changes, cleanup, or role seeding.
+            assert_live_database(conn)
             conn.executescript(SCHEMA)
             # Older test databases did not bind characters to EVE's owner hash.
             # Never populate legacy rows from an unverified subsequent login.
