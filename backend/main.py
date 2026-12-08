@@ -12,15 +12,16 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from cryptography.fernet import Fernet
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
-from . import sso, sync
+from . import pilots, pilot_details, pilot_sync, sso, sync
 from .build import frontend_build_error
 from .config import ROOT, Settings
-from .constants import APP_BUILD, MODULE_PERMISSIONS, MODULE_SCOPES, PERMISSIONS
+from .constants import APP_BUILD, CORPORATE_PERMISSIONS, MODULE_PERMISSIONS, MODULE_SCOPES, PERMISSIONS
 from .db import Database, audit, dump
+from .pilot_catalog import PILOT_DETAILS, PILOT_SCOPES, disclosure
 from .security import (FLOW_COOKIE, SESSION_COOKIE, Principal, create_session, csrf_for,
                        get_principal, permissions_for, require_admin, require_csrf, require_permission, set_cookie, verify_mfa)
 
@@ -28,6 +29,8 @@ from .security import (FLOW_COOKIE, SESSION_COOKIE, Principal, create_session, c
 class AuthStart(BaseModel):
     purpose: str = 'login'
     modules: list[str] = Field(default_factory=list, max_length=7)
+    # Explicit recovery/identity-only choice, never silently downscope a grant.
+    basic: bool = False
 
 
 class MFAInput(BaseModel):
@@ -37,12 +40,12 @@ class MFAInput(BaseModel):
 class AccessInput(BaseModel):
     user_id: str = Field(min_length=1, max_length=100)
     corporation_id: int = Field(gt=0, lt=2**63)
-    permissions: list[str] = Field(max_length=4)
+    permissions: list[str] = Field(max_length=len(CORPORATE_PERMISSIONS))
 
 
 class RoleInput(BaseModel):
     name: str = Field(min_length=1, max_length=80)
-    permissions: list[str] = Field(max_length=4)
+    permissions: list[str] = Field(max_length=len(PERMISSIONS))
 
 
 class AssignmentInput(BaseModel):
@@ -67,6 +70,9 @@ def character_dict(row) -> dict:
 def session_payload(request: Request, principal: Principal | None) -> dict:
     settings: Settings = request.app.state.settings
     result = {'mode': settings.mode, 'build': APP_BUILD, 'sso_configured': settings.sso_configured,
+              'pilot_data_enabled': settings.pilot_data_enabled,
+              'pilot_disclosure': disclosure() if settings.pilot_data_enabled else [],
+              'corporate_scopes': sorted(set(MODULE_SCOPES.values())) if settings.pilot_data_enabled else [],
               'authenticated': bool(principal), 'user': None, 'characters': [], 'csrf': None}
     if not principal:
         return result
@@ -122,6 +128,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             try:
                 with db.connection() as conn:
                     corp_ids = [r['id'] for r in conn.execute('SELECT id FROM corporations').fetchall()]
+                    conn.execute("DELETE FROM app_metadata WHERE key LIKE 'pilot_revoked:%' AND CAST(value AS INTEGER)<?",
+                                 (time.time_ns() // 1_000_000 - 620_000,))
                 for corp_id in corp_ids:
                     if stop.is_set():
                         return
@@ -131,15 +139,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 pass
             stop.wait(60)
 
+    def pilot_worker():
+        if stop.wait(12):
+            return
+        while not stop.is_set():
+            try:
+                with db.connection() as conn:
+                    chars = [r['character_id'] for r in conn.execute(
+                        "SELECT character_id FROM pilot_authorizations WHERE state='ready' ORDER BY character_id").fetchall()]
+                for character_id in chars:
+                    if stop.is_set():
+                        return
+                    try:
+                        pilot_sync.sync_pilot(db, settings, character_id)
+                    except Exception:
+                        # One damaged character must not starve all later pilots.
+                        # Do not log private data, tokens, or upstream URLs.
+                        continue
+            except Exception:
+                # Do not log ESI URLs, tokens, personal contents or raw errors.
+                pass
+            stop.wait(60)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        thread = None
+        threads = []
         if settings.start_worker:
-            thread = threading.Thread(target=worker, name='esi-sync', daemon=True)
-            thread.start()
+            threads.append(threading.Thread(target=worker, name='esi-sync', daemon=True))
+            if settings.pilot_data_enabled:
+                threads.append(threading.Thread(target=pilot_worker, name='pilot-esi-sync', daemon=True))
+            for thread in threads:
+                thread.start()
         yield
         stop.set()
-        if thread:
+        for thread in threads:
             thread.join(timeout=2)
 
     app = FastAPI(title='КОРПУС', docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -210,9 +243,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 require_admin(principal)
         if payload.purpose == 'source':
             require_admin(principal)
-            if not payload.modules or any(name not in MODULE_SCOPES for name in payload.modules):
+            if payload.basic or not payload.modules or any(name not in MODULE_SCOPES for name in payload.modules):
                 raise HTTPException(400, 'Выберите разрешения для источника')
             scopes = sorted({MODULE_SCOPES[name] for name in payload.modules})
+        if settings.pilot_data_enabled and not payload.basic:
+            # One disclosed read-only request. Corporate scopes are included so
+            # authorizing a pilot cannot silently narrow an existing corp source.
+            scopes = sorted(set(PILOT_SCOPES) | set(MODULE_SCOPES.values()))
         url, state = sso.authorization_url(settings, db, payload.purpose,
                                            principal.user_id if principal and payload.purpose != 'login' else None,
                                            principal.session_hash if principal and payload.purpose != 'login' else None,
@@ -238,77 +275,143 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     raise sso.ExternalError('Сессия изменилась')
                 if principal.is_admin or flow['purpose'] == 'source':
                     require_admin(principal)
-            tokens = sso.exchange_code(settings, code, flow['verifier'])
-            claims = sso.validate_access_token(settings, tokens['access_token'])
-            character_id = claims['character_id']
-            if not set(flow['requested_scopes']).issubset(set(claims['scopes'])):
-                raise sso.ExternalError('Не предоставлены необходимые разрешения')
-            try:
-                profile = sso.character_profile(settings, character_id)
-            except sso.ExternalError:
-                if flow['purpose'] == 'source':
-                    raise
-                profile = {'corporation_id': None, 'corporation_name': None, 'ticker': ''}
-            now = int(time.time())
-            with sso.source_lock(character_id), db.connection() as conn:
-                conn.execute('BEGIN IMMEDIATE')
-                existing = conn.execute('SELECT * FROM characters WHERE id=?', (character_id,)).fetchone()
-                if existing and (not existing['owner_hash'] or not hmac.compare_digest(existing['owner_hash'], claims['owner_hash'])):
-                    # An EVE character can be transferred to a different account.
-                    # Never let its new owner inherit the old owner's site account.
-                    conn.execute('DELETE FROM sessions WHERE user_id=?', (existing['user_id'],))
-                    conn.execute("UPDATE sources SET state='reauthorize',last_error=? WHERE character_id=?",
-                                 ('Владелец персонажа не совпадает или не был подтверждён.', character_id))
-                    audit(conn, existing['user_id'], 'character.owner_mismatch', f'character={character_id}')
-                    # Persist revocation even though the OAuth flow is rejected.
-                    conn.commit()
-                    raise sso.OwnerMismatch('Владелец персонажа не совпадает с прежней привязкой.')
-                if flow['purpose'] == 'login':
-                    user_id = existing['user_id'] if existing else uuid.uuid4().hex
-                    if not existing:
-                        conn.execute('INSERT INTO users(id,created_at) VALUES(?,?)', (user_id, now))
-                        conn.execute('INSERT INTO characters(id,user_id,name,corporation_id,corporation_name,owner_hash,is_primary,created_at) VALUES(?,?,?,?,?,?,1,?)',
-                                     (character_id, user_id, claims['name'], profile['corporation_id'], profile['corporation_name'], claims['owner_hash'], now))
+            with sso.exchange_authorization(settings, code, flow['verifier']) as (tokens, claims):
+                character_id = claims['character_id']
+                personal_requested = settings.pilot_data_enabled and set(PILOT_SCOPES).issubset(flow['requested_scopes'])
+                # Serialize affiliation, grant replacement, unlink and collectors.
+                with sso.source_lock(character_id):
+                    source_before = pilot_before = None
+                    if flow['requested_scopes']:
+                        # A successfully exchanged, signed scoped grant may have
+                        # invalidated the old refresh token already. Persist a
+                        # fail-closed marker *before* later checks/network/DB work;
+                        # successful callbacks restore only the appropriate rows.
+                        with db.connection() as conn:
+                            conn.execute('BEGIN IMMEDIATE')
+                            source_before = conn.execute('SELECT state FROM sources WHERE character_id=?', (character_id,)).fetchone()
+                            pilot_before = conn.execute('SELECT state FROM pilot_authorizations WHERE character_id=?', (character_id,)).fetchone()
+                            conn.execute("UPDATE sources SET state='reauthorize',last_error=? WHERE character_id=?",
+                                         ('Новая авторизация не завершена; повторите подключение источника.', character_id))
+                            conn.execute("UPDATE pilot_authorizations SET state='reauthorize' WHERE character_id=?", (character_id,))
+                    if flow['purpose'] != 'login':
+                        # The flow can wait on a collector or SSO. Do not link
+                        # or alter a source after the initiating session expires.
+                        principal = get_principal(request, required=False)
+                        if not principal or principal.user_id != flow['user_id'] or principal.session_hash != flow['session_hash']:
+                            raise sso.ExternalError('Сессия изменилась')
+                        if principal.is_admin or flow['purpose'] == 'source':
+                            require_admin(principal)
+                    with db.connection() as conn:
+                        if sso.flow_precedes_personal_removal(conn, flow, character_id):
+                            raise sso.ExternalError('Данные персонажа были удалены после начала этой авторизации. Начните заново.')
+                    if not set(flow['requested_scopes']).issubset(set(claims['scopes'])):
+                        raise sso.ExternalError('Не предоставлены необходимые разрешения')
+                    verified_corp, verified_at = None, None
+                    if personal_requested:
+                        try:
+                            verified_corp, verified_at = pilot_sync.verified_corporation(db, settings, character_id)
+                            profile = pilot_sync.corporation_profile(db, settings, verified_corp)
+                        except sso.ExternalError:
+                            if flow['purpose'] == 'source':
+                                raise
+                            # Owners can still log in, but no role can see their
+                            # private data until consent is rebound to a verified corp.
+                            profile = {'corporation_id': None, 'corporation_name': None, 'ticker': ''}
                     else:
-                        conn.execute('UPDATE characters SET name=?,corporation_id=COALESCE(?,corporation_id),corporation_name=COALESCE(?,corporation_name) WHERE id=?',
-                                     (claims['name'], profile['corporation_id'], profile['corporation_name'], character_id))
-                    audit(conn, user_id, 'eve.login', f'character={character_id}')
-                    status = 'login'
-                elif flow['purpose'] == 'link':
-                    user_id = principal.user_id
-                    if existing and existing['user_id'] != user_id:
-                        raise sso.ExternalError('Этот персонаж уже привязан к другой учётной записи')
-                    if not existing:
-                        conn.execute('INSERT INTO characters(id,user_id,name,corporation_id,corporation_name,owner_hash,is_primary,created_at) VALUES(?,?,?,?,?,?,0,?)',
-                                     (character_id, user_id, claims['name'], profile['corporation_id'], profile['corporation_name'], claims['owner_hash'], now))
-                    else:
-                        conn.execute('UPDATE characters SET name=?,corporation_id=COALESCE(?,corporation_id),corporation_name=COALESCE(?,corporation_name) WHERE id=?',
-                                     (claims['name'], profile['corporation_id'], profile['corporation_name'], character_id))
-                    audit(conn, user_id, 'character.linked', f'character={character_id}')
-                    status = 'linked'
-                else:
-                    user_id = principal.user_id
-                    if not existing or existing['user_id'] != user_id:
-                        raise sso.ExternalError('Сначала привяжите персонажа к текущему пользователю')
-                    refresh = tokens.get('refresh_token')
-                    if not isinstance(refresh, str) or not refresh:
-                        raise sso.ExternalError('EVE SSO не предоставил обновляемую авторизацию')
-                    corp_id = profile['corporation_id']
-                    encrypted = Fernet(settings.token_key.encode()).encrypt(refresh.encode()).decode()
-                    conn.execute('UPDATE characters SET name=?,corporation_id=?,corporation_name=? WHERE id=?',
-                                 (claims['name'], corp_id, profile['corporation_name'], character_id))
-                    conn.execute('INSERT INTO corporations(id,name,ticker,created_at) VALUES(?,?,?,?) '
-                                 'ON CONFLICT(id) DO UPDATE SET name=excluded.name,ticker=excluded.ticker',
-                                 (corp_id, profile['corporation_name'], profile['ticker'], now))
-                    conn.execute('INSERT INTO sources(character_id,corporation_id,refresh_token_encrypted,scopes,state,last_error,updated_at) VALUES(?,?,?,?,?,?,?) '
-                                 'ON CONFLICT(character_id) DO UPDATE SET corporation_id=excluded.corporation_id,refresh_token_encrypted=excluded.refresh_token_encrypted,'
-                                 'scopes=excluded.scopes,state=excluded.state,last_error=NULL,updated_at=excluded.updated_at',
-                                 (character_id, corp_id, encrypted, dump(claims['scopes']), 'ready', None, now))
-                    # A new source can unblock a missing-source state. Do not clear
-                    # error cooldowns: an earlier page may still be cached by ESI.
-                    conn.execute("UPDATE sync_states SET next_allowed_at=0 WHERE corporation_id=? AND status='no_source'", (corp_id,))
-                    audit(conn, user_id, 'source.authorized', f'character={character_id}; corporation={corp_id}')
-                    status = 'source'
+                        try:
+                            profile = sso.character_profile(settings, character_id)
+                        except sso.ExternalError:
+                            if flow['purpose'] == 'source':
+                                raise
+                            profile = {'corporation_id': None, 'corporation_name': None, 'ticker': ''}
+                    now = int(time.time())
+                    with db.connection() as conn:
+                        conn.execute('BEGIN IMMEDIATE')
+                        existing = conn.execute('SELECT * FROM characters WHERE id=?', (character_id,)).fetchone()
+                        if existing and (not existing['owner_hash'] or not hmac.compare_digest(existing['owner_hash'], claims['owner_hash'])):
+                            # An EVE character can be transferred to a different account.
+                            # Never let its new owner inherit the old owner's site account.
+                            conn.execute('DELETE FROM sessions WHERE user_id=?', (existing['user_id'],))
+                            conn.execute("UPDATE sources SET state='reauthorize',last_error=? WHERE character_id=?",
+                                         ('Владелец персонажа не совпадает или не был подтверждён.', character_id))
+                            conn.execute("UPDATE pilot_authorizations SET state='reauthorize' WHERE character_id=?", (character_id,))
+                            audit(conn, existing['user_id'], 'character.owner_mismatch', f'character={character_id}')
+                            # Persist revocation even though the OAuth flow is rejected.
+                            conn.commit()
+                            raise sso.OwnerMismatch('Владелец персонажа не совпадает с прежней привязкой.')
+                        if flow['purpose'] == 'login':
+                            user_id = existing['user_id'] if existing else uuid.uuid4().hex
+                            if not existing:
+                                conn.execute('INSERT INTO users(id,created_at) VALUES(?,?)', (user_id, now))
+                                conn.execute('INSERT INTO characters(id,user_id,name,corporation_id,corporation_name,owner_hash,is_primary,created_at) VALUES(?,?,?,?,?,?,1,?)',
+                                             (character_id, user_id, claims['name'], profile['corporation_id'], profile['corporation_name'], claims['owner_hash'], now))
+                            else:
+                                conn.execute('UPDATE characters SET name=?,corporation_id=COALESCE(?,corporation_id),corporation_name=COALESCE(?,corporation_name) WHERE id=?',
+                                             (claims['name'], profile['corporation_id'], profile['corporation_name'], character_id))
+                            audit(conn, user_id, 'eve.login', f'character={character_id}')
+                            status = 'login'
+                        elif flow['purpose'] == 'link':
+                            user_id = principal.user_id
+                            if existing and existing['user_id'] != user_id:
+                                raise sso.ExternalError('Этот персонаж уже привязан к другой учётной записи')
+                            if not existing:
+                                conn.execute('INSERT INTO characters(id,user_id,name,corporation_id,corporation_name,owner_hash,is_primary,created_at) VALUES(?,?,?,?,?,?,0,?)',
+                                             (character_id, user_id, claims['name'], profile['corporation_id'], profile['corporation_name'], claims['owner_hash'], now))
+                            else:
+                                conn.execute('UPDATE characters SET name=?,corporation_id=COALESCE(?,corporation_id),corporation_name=COALESCE(?,corporation_name) WHERE id=?',
+                                             (claims['name'], profile['corporation_id'], profile['corporation_name'], character_id))
+                            audit(conn, user_id, 'character.linked', f'character={character_id}')
+                            status = 'linked'
+                        else:
+                            user_id = principal.user_id
+                            if not existing or existing['user_id'] != user_id:
+                                raise sso.ExternalError('Сначала привяжите персонажа к текущему пользователю')
+                            refresh = tokens.get('refresh_token')
+                            if not isinstance(refresh, str) or not refresh:
+                                raise sso.ExternalError('EVE SSO не предоставил обновляемую авторизацию')
+                            corp_id = profile['corporation_id']
+                            encrypted = Fernet(settings.token_key.encode()).encrypt(refresh.encode()).decode()
+                            conn.execute('UPDATE characters SET name=?,corporation_id=?,corporation_name=? WHERE id=?',
+                                         (claims['name'], corp_id, profile['corporation_name'], character_id))
+                            conn.execute('INSERT INTO corporations(id,name,ticker,created_at) VALUES(?,?,?,?) '
+                                         'ON CONFLICT(id) DO UPDATE SET name=excluded.name,ticker=excluded.ticker',
+                                         (corp_id, profile['corporation_name'], profile['ticker'], now))
+                            conn.execute('INSERT INTO sources(character_id,corporation_id,refresh_token_encrypted,scopes,state,last_error,updated_at) VALUES(?,?,?,?,?,?,?) '
+                                         'ON CONFLICT(character_id) DO UPDATE SET corporation_id=excluded.corporation_id,refresh_token_encrypted=excluded.refresh_token_encrypted,'
+                                         'scopes=excluded.scopes,state=excluded.state,last_error=NULL,updated_at=excluded.updated_at',
+                                         (character_id, corp_id, encrypted, dump(claims['scopes']), 'ready', None, now))
+                            # Keep existing error cooldowns; only a missing-source state is unblocked.
+                            conn.execute("UPDATE sync_states SET next_allowed_at=0 WHERE corporation_id=? AND status='no_source'", (corp_id,))
+                            audit(conn, user_id, 'source.authorized', f'character={character_id}; corporation={corp_id}')
+                            status = 'source'
+                        if personal_requested:
+                            refresh = tokens.get('refresh_token')
+                            if not isinstance(refresh, str) or not refresh:
+                                raise sso.ExternalError('EVE SSO не предоставил обновляемую авторизацию')
+                            encrypted = Fernet(settings.token_key.encode()).encrypt(refresh.encode()).decode()
+                            # Both rows always carry the same token generation. A broad
+                            # login never silently removes existing corporate scopes.
+                            conn.execute('UPDATE sources SET refresh_token_encrypted=?,scopes=?,updated_at=? WHERE character_id=?',
+                                         (encrypted, dump(claims['scopes']), now, character_id))
+                            if flow['purpose'] == 'source' or (source_before and source_before['state'] == 'ready'):
+                                conn.execute("UPDATE sources SET state='ready',last_error=NULL WHERE character_id=?", (character_id,))
+                            conn.execute('''INSERT INTO pilot_authorizations(character_id,refresh_token_encrypted,scopes,state,
+                                         consent_corporation_id,verified_corporation_id,corporation_checked_at,updated_at) VALUES(?,?,?,?,?,?,?,?)
+                                         ON CONFLICT(character_id) DO UPDATE SET refresh_token_encrypted=excluded.refresh_token_encrypted,
+                                         scopes=excluded.scopes,state=excluded.state,consent_corporation_id=excluded.consent_corporation_id,
+                                         verified_corporation_id=excluded.verified_corporation_id,
+                                         corporation_checked_at=excluded.corporation_checked_at,updated_at=excluded.updated_at''',
+                                         (character_id, encrypted, dump(claims['scopes']), 'ready',
+                                          verified_corp, verified_corp, verified_at, now))
+                            conn.execute('DELETE FROM app_metadata WHERE key=?', (f'pilot_error_pause:{character_id}',))
+                            audit(conn, user_id, 'pilot.authorized', f'character={character_id}')
+                        elif flow['purpose'] == 'source':
+                            # If a narrowed corporate authorization replaced the grant,
+                            # never continue using an obsolete personal refresh token.
+                            if pilot_before:
+                                state = pilot_before['state'] if set(PILOT_SCOPES).issubset(claims['scopes']) else 'reauthorize'
+                                conn.execute('UPDATE pilot_authorizations SET refresh_token_encrypted=?,scopes=?,state=?,updated_at=? WHERE character_id=?',
+                                             (encrypted, dump(claims['scopes']), state, now, character_id))
             response = RedirectResponse('/?' + urlencode({'auth': status}), status_code=303)
             if flow['purpose'] == 'login':
                 if principal:
@@ -319,11 +422,191 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             response = RedirectResponse('/?auth=owner_changed', status_code=303)
         except HTTPException:
             response = RedirectResponse('/?auth=failed', status_code=303)
-        except (sso.ExternalError, ValueError, KeyError, TypeError):
+        except (sso.ExternalError, ValueError, KeyError, TypeError, sqlite3.Error):
             response = RedirectResponse('/?auth=failed', status_code=303)
         finally:
             response.delete_cookie(FLOW_COOKIE, path='/api/auth/callback', secure=settings.secure_cookie, httponly=True, samesite='lax')
         return response
+
+    @app.get('/api/pilots')
+    def pilot_directory(request: Request, offset: int = Query(default=0, ge=0, le=1000000000),
+                        limit: int = Query(default=50, ge=1, le=200)):
+        return pilots.directory(db, settings, get_principal(request), offset, limit)
+
+    @app.get('/api/pilots/{char_id}')
+    def pilot_profile(char_id: int, request: Request):
+        valid_id(char_id)
+        get_principal(request)
+        with sso.source_lock(char_id):
+            principal = get_principal(request)
+            return pilots.profile(db, settings, principal, char_id)
+
+    @app.get('/api/pilots/{char_id}/portrait')
+    def pilot_portrait(char_id: int, request: Request):
+        valid_id(char_id)
+        principal = get_principal(request)
+        pilots.pilot_context(db, principal, char_id)
+        try:
+            image, media_type = sso.character_portrait(settings, char_id)
+        except sso.ExternalError as exc:
+            raise HTTPException(503, exc.message) from exc
+        pilots.pilot_context(db, get_principal(request), char_id)
+        return Response(image, media_type=media_type)
+
+    @app.get('/api/pilots/{char_id}/data/{module}')
+    def pilot_data(char_id: int, module: str, request: Request,
+                   offset: int = Query(default=0, ge=0, le=1000000000),
+                   limit: int = Query(default=100, ge=1, le=200)):
+        valid_id(char_id)
+        get_principal(request)
+        with sso.source_lock(char_id):
+            principal = get_principal(request)
+            result = pilots.module_data(db, settings, principal, char_id, module, offset, limit)
+            # Decrypting a large page can take time. Revalidate the session and
+            # role after that work, not only before waiting for the lock.
+            principal = get_principal(request)
+            _module, context = pilots.authorize_module(db, settings, principal, char_id, module)
+            if result['items'] is not None:
+                with db.connection() as conn:
+                    state = conn.execute('''SELECT status,data_encrypted IS NOT NULL AS has_data FROM pilot_snapshots
+                                            WHERE character_id=? AND module=?''', (char_id, module)).fetchone()
+                if not state or not state['has_data'] or state['status'] == 'forbidden':
+                    raise HTTPException(404, 'Раздел недоступен')
+            if not context['owned'] and result['items'] is not None:
+                with db.connection() as conn:
+                    audit(conn, principal.user_id, 'pilot.data_viewed', f'character={char_id}; category={module}')
+            return result
+
+    @app.post('/api/me/characters/{char_id}/personal/sync')
+    def sync_personal(char_id: int, request: Request, tasks: BackgroundTasks):
+        valid_id(char_id)
+        principal = get_principal(request)
+        require_csrf(request, principal)
+        if principal.is_admin:
+            require_admin(principal)
+        if not settings.pilot_data_enabled:
+            raise HTTPException(404, 'Личные данные отключены')
+        with db.connection() as conn:
+            if not conn.execute('SELECT 1 FROM characters WHERE id=? AND user_id=?', (char_id, principal.user_id)).fetchone():
+                raise HTTPException(404, 'Персонаж не найден')
+            if not conn.execute("SELECT 1 FROM pilot_authorizations WHERE character_id=? AND state='ready'", (char_id,)).fetchone():
+                raise HTTPException(409, 'Личный доступ не авторизован')
+        tasks.add_task(pilot_sync.sync_pilot, db, settings, char_id)
+        return {'ok': True, 'message': 'Проверим доступные разделы с учётом пауз и кеша ESI.'}
+
+    @app.delete('/api/me/characters/{char_id}/personal')
+    def stop_personal(char_id: int, request: Request):
+        valid_id(char_id)
+        principal = get_principal(request)
+        require_csrf(request, principal)
+        if principal.is_admin:
+            require_admin(principal)
+        with sso.source_lock(char_id), db.connection() as conn:
+            principal = get_principal(request)
+            require_csrf(request, principal)
+            if principal.is_admin:
+                require_admin(principal)
+            conn.execute('BEGIN IMMEDIATE')
+            if not conn.execute('SELECT 1 FROM characters WHERE id=? AND user_id=?', (char_id, principal.user_id)).fetchone():
+                raise HTTPException(404, 'Персонаж не найден')
+            # Cascades delete encrypted snapshots and saved mail bodies. Do not
+            # revoke a CCP-wide grant that may also run a corporate source.
+            sso.mark_personal_removal(conn, char_id)
+            conn.execute('DELETE FROM pilot_authorizations WHERE character_id=?', (char_id,))
+            conn.execute('DELETE FROM app_metadata WHERE key IN (?,?,?,?,?)',
+                         (f'pilot_corp_retry:{char_id}', f'pilot_mail_next:{char_id}', f'pilot_detail_next:{char_id}',
+                          f'pilot_detail_turn:{char_id}', f'pilot_error_pause:{char_id}'))
+            audit(conn, principal.user_id, 'pilot.personal_disabled', f'character={char_id}')
+        return {'ok': True, 'message': 'Личные данные удалены с сайта. Отзыв доступа в CCP выполняется отдельно.'}
+
+    @app.post('/api/pilots/{char_id}/mail/{mail_id}')
+    def pilot_mail(char_id: int, mail_id: int, request: Request):
+        valid_id(char_id)
+        valid_id(mail_id)
+        principal = get_principal(request)
+        require_csrf(request, principal)
+        with sso.source_lock(char_id):
+            principal = get_principal(request)
+            require_csrf(request, principal)
+            # This performs the same server-side owner/role/consent checks as
+            # every other private category; IDs are never arbitrary ESI paths.
+            headers = pilots.module_data(db, settings, principal, char_id, 'mail', 0, 1)
+            if headers['items'] is None:
+                raise HTTPException(404, 'Письмо не найдено или недоступно')
+            try:
+                result = pilot_sync.mail_body(db, settings, char_id, mail_id)
+            except sso.ExternalError as exc:
+                status = exc.status if exc.status in (403, 404, 429) else 403 if exc.status == 401 else 503
+                raise HTTPException(status, exc.message) from exc
+            # The session, MFA or permission may have been removed while ESI
+            # was answering; a captured Principal alone is not sufficient.
+            principal = get_principal(request)
+            if pilots.module_data(db, settings, principal, char_id, 'mail', 0, 1)['items'] is None:
+                raise HTTPException(404, 'Письмо не найдено или недоступно')
+            context = pilots.pilot_context(db, principal, char_id)
+            if not context['owned']:
+                with db.connection() as conn:
+                    audit(conn, principal.user_id, 'pilot.mail_viewed', f'character={char_id}; mail={mail_id}')
+            return pilots.browser_numbers(result)
+
+    @app.post('/api/pilots/{char_id}/details/{kind}/{record_id}')
+    def pilot_detail(char_id: int, kind: str, record_id: str, request: Request):
+        valid_id(char_id)
+        principal = get_principal(request)
+        require_csrf(request, principal)
+        detail = PILOT_DETAILS.get(kind)
+        if not detail or len(record_id) > 40:
+            raise HTTPException(404, 'Запись не найдена или недоступна')
+        with sso.source_lock(char_id):
+            principal = get_principal(request)
+            require_csrf(request, principal)
+            parent = pilots.module_data(db, settings, principal, char_id, detail.module, 0, 1)
+            if parent['items'] is None:
+                raise HTTPException(404, 'Раздел недоступен')
+            try:
+                result = pilot_details.get_detail(db, settings, char_id, kind, record_id, refresh_cached=True)
+            except sso.ExternalError as exc:
+                status = exc.status if exc.status in (403, 404, 429) else 403 if exc.status == 401 else 503
+                raise HTTPException(status, exc.message) from exc
+            principal = get_principal(request)
+            parent = pilots.module_data(db, settings, principal, char_id, detail.module, 0, 1)
+            if parent['items'] is None:
+                raise HTTPException(404, 'Раздел недоступен')
+            context = pilots.pilot_context(db, principal, char_id)
+            if not context['owned'] and result['items'] is not None:
+                with db.connection() as conn:
+                    audit(conn, principal.user_id, 'pilot.detail_viewed', f'character={char_id}; section={kind}; record={record_id}')
+            return pilots.browser_numbers(result)
+
+    @app.get('/api/pilots/{char_id}/details/{kind}/{record_id}/versions')
+    def pilot_detail_versions(char_id: int, kind: str, record_id: str, request: Request,
+                              offset: int = Query(default=0, ge=0, le=1000000000),
+                              limit: int = Query(default=5, ge=1, le=20)):
+        valid_id(char_id)
+        get_principal(request)
+        detail = PILOT_DETAILS.get(kind)
+        if not detail or len(record_id) > 40:
+            raise HTTPException(404, 'Запись не найдена или недоступна')
+        with sso.source_lock(char_id):
+            principal = get_principal(request)
+            if pilots.module_data(db, settings, principal, char_id, detail.module, 0, 1)['items'] is None:
+                raise HTTPException(404, 'Раздел недоступен')
+            try:
+                result = pilot_details.versions(db, settings, char_id, kind, record_id, offset, limit)
+            except sso.ExternalError as exc:
+                status = exc.status if exc.status in (403, 404) else 503
+                raise HTTPException(status, exc.message) from exc
+            # Role/session revocation while an encrypted page is being read must
+            # not disclose even a previously authorized version.
+            principal = get_principal(request)
+            if pilots.module_data(db, settings, principal, char_id, detail.module, 0, 1)['items'] is None:
+                raise HTTPException(404, 'Раздел недоступен')
+            context = pilots.pilot_context(db, principal, char_id)
+            if not context['owned'] and result['items']:
+                with db.connection() as conn:
+                    audit(conn, principal.user_id, 'pilot.detail_history_viewed',
+                          f'character={char_id}; section={kind}; record={record_id}')
+            return pilots.browser_numbers(result)
 
     @app.get('/api/corporations')
     def corporations(request: Request):
@@ -451,6 +734,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if principal.is_admin:
             require_admin(principal)
         with sso.source_lock(char_id), db.connection() as conn:
+            principal = get_principal(request)
+            require_csrf(request, principal)
+            if principal.is_admin:
+                require_admin(principal)
             conn.execute('BEGIN IMMEDIATE')
             char = conn.execute('SELECT * FROM characters WHERE id=? AND user_id=?', (char_id, principal.user_id)).fetchone()
             if not char:
@@ -458,14 +745,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if str(char_id) == settings.admin_character_id:
                 raise HTTPException(409, 'Нельзя отвязать назначенного администратора без изменения серверной конфигурации')
             count = conn.execute('SELECT COUNT(*) AS n FROM characters WHERE user_id=?', (principal.user_id,)).fetchone()['n']
-            if count <= 1:
-                raise HTTPException(409, 'Сначала привяжите другого персонажа, чтобы не потерять вход')
+            sso.mark_personal_removal(conn, char_id)
             conn.execute('DELETE FROM characters WHERE id=?', (char_id,))
-            if char['is_primary']:
+            conn.execute('DELETE FROM app_metadata WHERE key IN (?,?,?,?,?)',
+                         (f'pilot_corp_retry:{char_id}', f'pilot_mail_next:{char_id}', f'pilot_detail_next:{char_id}',
+                          f'pilot_detail_turn:{char_id}', f'pilot_error_pause:{char_id}'))
+            if count == 1:
+                # Last character: remove the now-empty account, its sessions,
+                # authorizations and assignments rather than retaining its data.
+                conn.execute('DELETE FROM oauth_flows WHERE user_id=?', (principal.user_id,))
+                conn.execute('DELETE FROM users WHERE id=?', (principal.user_id,))
+            elif char['is_primary']:
                 next_char = conn.execute('SELECT id FROM characters WHERE user_id=? ORDER BY created_at,id LIMIT 1', (principal.user_id,)).fetchone()
                 conn.execute('UPDATE characters SET is_primary=1 WHERE id=?', (next_char['id'],))
             audit(conn, principal.user_id, 'character.unlinked', f'character={char_id}')
-        return {'ok': True}
+        response = JSONResponse({'ok': True, 'account_deleted': count == 1})
+        if count == 1:
+            response.delete_cookie(SESSION_COOKIE, path='/', secure=settings.secure_cookie, httponly=True, samesite='lax')
+        return response
 
     @app.get('/api/admin/users')
     def users(request: Request):
@@ -486,7 +783,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         principal = get_principal(request)
         require_csrf(request, principal)
         require_admin(principal)
-        if any(p not in PERMISSIONS for p in payload.permissions):
+        # Personal categories are granted by explicit role assignments only.
+        if any(p not in CORPORATE_PERMISSIONS for p in payload.permissions):
             raise HTTPException(400, 'Неизвестное разрешение')
         with db.connection() as conn:
             conn.execute('BEGIN IMMEDIATE')

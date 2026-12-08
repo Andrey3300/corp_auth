@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS oauth_flows (
     user_id TEXT,
     session_hash TEXT,
     requested_scopes TEXT NOT NULL,
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    issued_at_ms INTEGER
 );
 CREATE TABLE IF NOT EXISTS corporations (
     id INTEGER PRIMARY KEY,
@@ -82,6 +83,95 @@ CREATE TABLE IF NOT EXISTS sources (
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sources_corp ON sources(corporation_id);
+-- Separate consent and encrypted personal snapshots; never reuse corporate records.
+-- The encrypted token is mirrored with sources under source_lock when both exist.
+CREATE TABLE IF NOT EXISTS pilot_authorizations (
+    character_id INTEGER PRIMARY KEY REFERENCES characters(id) ON DELETE CASCADE,
+    refresh_token_encrypted TEXT NOT NULL,
+    scopes TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'ready',
+    consent_corporation_id INTEGER,
+    verified_corporation_id INTEGER,
+    corporation_checked_at INTEGER,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pilot_snapshots (
+    character_id INTEGER NOT NULL REFERENCES pilot_authorizations(character_id) ON DELETE CASCADE,
+    module TEXT NOT NULL,
+    status TEXT NOT NULL,
+    data_encrypted TEXT,
+    complete INTEGER NOT NULL DEFAULT 0,
+    last_success INTEGER,
+    last_attempt_at INTEGER,
+    last_error TEXT,
+    last_error_at INTEGER,
+    next_allowed_at INTEGER NOT NULL DEFAULT 0,
+    backfill_state TEXT,
+    PRIMARY KEY (character_id, module)
+);
+-- History is append/update only, unlike inventories and balances. Content is
+-- encrypted per record so the archive can grow and be paginated independently.
+CREATE TABLE IF NOT EXISTS pilot_history (
+    character_id INTEGER NOT NULL REFERENCES pilot_authorizations(character_id) ON DELETE CASCADE,
+    module TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    sort_key TEXT NOT NULL DEFAULT '',
+    data_encrypted TEXT NOT NULL,
+    observed_at INTEGER NOT NULL,
+    PRIMARY KEY (character_id, module, record_id)
+);
+CREATE INDEX IF NOT EXISTS pilot_history_order ON pilot_history(character_id,module,sort_key DESC,record_id DESC);
+-- Detail data, like mail, is encrypted and retained until personal deletion.
+CREATE TABLE IF NOT EXISTS pilot_details (
+    character_id INTEGER NOT NULL REFERENCES pilot_authorizations(character_id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    module TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    data_encrypted TEXT,
+    status TEXT NOT NULL DEFAULT 'waiting',
+    last_success INTEGER,
+    last_attempt_at INTEGER,
+    last_error TEXT,
+    next_allowed_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (character_id,kind,record_id)
+);
+CREATE INDEX IF NOT EXISTS pilot_details_due ON pilot_details(character_id,next_allowed_at,last_attempt_at);
+-- Preserve earlier observed versions of mutable details. Contents stay
+-- encrypted and cascade with the personal authorization and parent detail.
+CREATE TABLE IF NOT EXISTS pilot_detail_versions (
+    id INTEGER PRIMARY KEY,
+    character_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    data_encrypted TEXT NOT NULL,
+    last_success INTEGER,
+    FOREIGN KEY (character_id,kind,record_id)
+        REFERENCES pilot_details(character_id,kind,record_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS pilot_detail_versions_order
+    ON pilot_detail_versions(character_id,kind,record_id,id DESC);
+-- A bounded one-time scan adds records archived by older builds to the detail
+-- queue. New records are enqueued atomically when their parent is saved.
+CREATE TABLE IF NOT EXISTS pilot_detail_backfills (
+    character_id INTEGER NOT NULL REFERENCES pilot_authorizations(character_id) ON DELETE CASCADE,
+    module TEXT NOT NULL,
+    catalog_version INTEGER NOT NULL,
+    cursor TEXT NOT NULL DEFAULT '',
+    finished INTEGER NOT NULL DEFAULT 0,
+    last_turn INTEGER NOT NULL DEFAULT 0,
+    next_allowed_at INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    PRIMARY KEY (character_id,module,catalog_version)
+);
+CREATE TABLE IF NOT EXISTS pilot_mail_bodies (
+    character_id INTEGER NOT NULL REFERENCES pilot_authorizations(character_id) ON DELETE CASCADE,
+    mail_id INTEGER NOT NULL,
+    data_encrypted TEXT,
+    last_success INTEGER,
+    next_allowed_at INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    PRIMARY KEY (character_id, mail_id)
+);
 CREATE TABLE IF NOT EXISTS sync_states (
     corporation_id INTEGER NOT NULL REFERENCES corporations(id) ON DELETE CASCADE,
     module TEXT NOT NULL,
@@ -187,6 +277,9 @@ class Database:
         conn = sqlite3.connect(self.path, timeout=10)
         conn.row_factory = sqlite3.Row
         conn.execute('PRAGMA foreign_keys = ON')
+        # Overwrite deleted cells in the live database where SQLite can do so.
+        # WAL files and independent backups still require separate handling.
+        conn.execute('PRAGMA secure_delete = ON')
         conn.execute('PRAGMA busy_timeout = 10000')
         try:
             yield conn
@@ -206,6 +299,15 @@ class Database:
             # Never populate legacy rows from an unverified subsequent login.
             if 'owner_hash' not in {row['name'] for row in conn.execute('PRAGMA table_info(characters)')}:
                 conn.execute('ALTER TABLE characters ADD COLUMN owner_hash TEXT')
+            if 'issued_at_ms' not in {row['name'] for row in conn.execute('PRAGMA table_info(oauth_flows)')}:
+                conn.execute('ALTER TABLE oauth_flows ADD COLUMN issued_at_ms INTEGER')
+            if 'verified_corporation_id' not in {row['name'] for row in conn.execute('PRAGMA table_info(pilot_authorizations)')}:
+                conn.execute('ALTER TABLE pilot_authorizations ADD COLUMN verified_corporation_id INTEGER')
+                # Older experimental snapshots used the longer-cached public
+                # character profile. Require a fresh affiliation check instead.
+                conn.execute('UPDATE pilot_authorizations SET corporation_checked_at=NULL')
+            if 'backfill_state' not in {row['name'] for row in conn.execute('PRAGMA table_info(pilot_snapshots)')}:
+                conn.execute('ALTER TABLE pilot_snapshots ADD COLUMN backfill_state TEXT')
             sync_columns = {row['name'] for row in conn.execute('PRAGMA table_info(sync_states)')}
             if 'last_snapshot_count' not in sync_columns:
                 # Do not infer the ESI count from previously retained archive rows.

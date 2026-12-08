@@ -27,6 +27,8 @@ class Settings:
     discord_channel_id: str
     user_agent: str
     start_worker: bool = True
+    # Opt in only after registering the displayed scopes and securing the site.
+    pilot_data_enabled: bool = False
 
     @property
     def mode(self) -> str:
@@ -59,6 +61,7 @@ class Settings:
             discord_channel_id=os.getenv('DISCORD_CHANNEL_ID', '').strip(),
             user_agent=os.getenv('ESI_USER_AGENT', 'Korpus-EVE/0.1 (contact: configure ESI_USER_AGENT)'),
             start_worker=os.getenv('DISABLE_WORKER', '0') != '1',
+            pilot_data_enabled=os.getenv('PILOT_DATA_ENABLED', '0') == '1',
         )
         settings.validate()
         return settings
