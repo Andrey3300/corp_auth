@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { watchScreenRefresh } from './autoRefresh'
 import { compatibleApiResponse, compatibleSession, EXPECTED_BUILD, SERVER_MISMATCH } from './backendCompatibility'
+import { snapshotCount, structureCounts } from './structureCounts'
 import { MODULE_PERMISSIONS, initialWorkspace, isTemporaryReadError, reconcileWorkspace, restrictWorkspace, revokeWorkspace } from './workspaceData'
 import {
   Activity, AlertCircle, AlertTriangle, ArrowDownLeft, ArrowRight, ArrowUpRight,
@@ -106,6 +107,12 @@ function date(value, withTime = true) {
   if (Number.isNaN(d.getTime())) return '—'
   return new Intl.DateTimeFormat('ru-RU', { day: '2-digit', month: 'short', ...(withTime ? { hour: '2-digit', minute: '2-digit' } : { year: 'numeric' }) }).format(d).replace('.', '')
 }
+function exactTime(value) {
+  if (!value) return '—'
+  const d = new Date(value * 1000)
+  if (Number.isNaN(d.getTime())) return '—'
+  return new Intl.DateTimeFormat('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(d)
+}
 function relative(value) {
   if (!value) return 'нет обновлений'
   const d = typeof value === 'number' ? value * 1000 : new Date(value).getTime()
@@ -146,18 +153,21 @@ function Empty({ icon: Icon = Database, title = 'Пока нет данных', 
   return <div className="empty-state"><span className="empty-icon"><Icon size={20}/></span><strong>{title}</strong>{description && <p>{description}</p>}{action}</div>
 }
 function DataState({ state, sourceName, compact = false, label }) {
-  if (!state) return <div className={`data-state data-state-warning ${compact ? 'compact' : ''}`}><AlertCircle size={14}/><span>{label ? `${label}: ` : ''}нет синхронизации. Нужен авторизованный источник ESI.</span></div>
+  if (!state) return <div className={`data-state data-state-warning ${compact ? 'compact' : ''}`}><AlertCircle size={14}/><span>{label ? `${label}: ` : ''}нет подтверждённого состояния синхронизации.</span></div>
   const running = state.status === 'running'
   const ttl = ({ members: 3600, contracts: 900, citadels: 3600, pos: 3600, wallets: 900, journal: 3600, transactions: 3600 })[state.module] || 3600
   const stale = state.last_success && Date.now() / 1000 - state.last_success > ttl * 2
   const bad = ['error', 'no_source', 'partial'].includes(state.status) || (!running && stale)
+  const error = ['error', 'no_source'].includes(state.status) && state.last_error
   const retry = ['error', 'no_source', 'partial'].includes(state.status) && state.next_allowed_at > Date.now() / 1000
   return <div className={`data-state ${bad ? 'data-state-warning' : ''} ${compact ? 'compact' : ''}`}>
     {bad ? <AlertTriangle size={14}/> : running ? <RefreshCw size={14}/> : <CheckCircle2 size={14}/>}
     <span>{label ? `${label}: ` : ''}{bad ? (state.last_error || (stale ? 'данные могли устареть' : 'данные могут быть неполными')) : running ? 'обновление…' : 'обновлено'}
-      {state.last_success ? ` · ${relative(state.last_success)}` : ''}
-      {state.source_character_id ? ` · источник: ${sourceName || `#${state.source_character_id}`}` : ''}
-      {retry ? ` · следующая попытка не раньше ${date(state.next_allowed_at)}` : ''}
+      {error ? state.last_error_at ? ` · ошибка зафиксирована ${exactTime(state.last_error_at)} (время браузера)` : ' · время сохранённой ошибки неизвестно' : ''}
+      {running && state.last_attempt_at ? ` · синхронизация начата ${exactTime(state.last_attempt_at)} (время браузера)` : ''}
+      {state.last_success ? ` · последний снимок: ${relative(state.last_success)}` : ''}
+      {state.source_character_id ? ` · источник последнего снимка: ${sourceName || `#${state.source_character_id}`}` : ''}
+      {retry ? ` · следующая попытка не раньше ${exactTime(state.next_allowed_at)} (время браузера)` : ''}
     </span>
   </div>
 }
@@ -249,10 +259,13 @@ function Overview({ corp, overview, datasets, events, navigate }) {
   const sortedContracts = [...contracts].sort((a, b) => (b.date_issued || '').localeCompare(a.date_issued || ''))
   const active = contracts.filter(c => !c._archived && ACTIVE_CONTRACTS.has(c.status)).length
   const known = module => Boolean(states[module]?.last_success)
+  const upwellCount = snapshotCount(states.citadels, overview.counts.citadels)
+  const posCount = snapshotCount(states.pos, overview.counts.pos)
+  const structuresKnown = upwellCount !== null && posCount !== null
   const metrics = [
     has('members') && { icon: Users, color: 'blue', label: 'Состав корпорации', value: known('members') ? number(overview.counts.members) : '—', detail: known('members') ? `${number(overview.linked_members)} подключено к сайту` : 'Нет данных ESI', to: 'members' },
     has('contracts') && { icon: FileText, color: 'gold', label: 'Контракты', value: known('contracts') ? number(overview.counts.contracts) : '—', detail: known('contracts') ? `${number(active)} открыто или в работе` : 'Нет данных ESI', to: 'contracts' },
-    has('structures') && { icon: Boxes, color: 'purple', label: 'Структуры', value: known('citadels') && known('pos') ? number((overview.counts.citadels || 0) + (overview.counts.pos || 0)) : '—', detail: known('citadels') && known('pos') ? `${number(overview.counts.citadels)} Upwell · ${number(overview.counts.pos)} POS` : 'Данные могут быть неполными', to: 'structures' },
+    has('structures') && { icon: Boxes, color: 'purple', label: 'Структуры', value: structuresKnown ? number(upwellCount + posCount) : '—', detail: structuresKnown ? `${number(upwellCount)} Upwell · ${number(posCount)} POS` : 'Данные могут быть неполными', to: 'structures' },
     has('finance') && { icon: Wallet, color: 'green', label: 'Кошельки корпорации', value: overview.wallet_total !== null ? isk(overview.wallet_total, true) : '—', unit: overview.wallet_total !== null ? 'ISK' : '', detail: known('wallets') ? 'Баланс подразделений' : 'Нет данных ESI', to: 'finance' },
   ].filter(Boolean)
   return <>
@@ -263,7 +276,7 @@ function Overview({ corp, overview, datasets, events, navigate }) {
       {has('members') && <section className="panel"><PanelHead icon={Users} title="Состав корпорации" subtitle="Участники по данным ESI" action="Весь состав" onAction={() => navigate('members')}/><DataState state={states.members} sourceName={getSourceName(overview, states.members)} compact/>{sortedMembers.length ? <><div className="table-labels members-labels"><span>ПИЛОТ</span><span>CHARACTER ID</span><span>НА САЙТЕ</span><span/></div>{sortedMembers.slice(0, 5).map((m, i) => <MemberRow item={m} index={i} key={m.id}/>)}</> : <Empty title={known('members') ? 'В списке нет участников' : 'Состав ещё не загружен'} description="Подключённые к сайту персонажи и полный состав — разные списки."/>}</section>}
       {has('contracts') && <section className="panel"><PanelHead icon={FileText} title="Корпоративные контракты" subtitle="Последние доступные записи" action="Все контракты" onAction={() => navigate('contracts')}/><DataState state={states.contracts} sourceName={getSourceName(overview, states.contracts)} compact/>{sortedContracts.length ? <div>{sortedContracts.slice(0, 4).map(c => <ContractRow item={c} key={c.contract_id}/>)}</div> : <Empty title={known('contracts') ? 'Контрактов не найдено' : 'Контракты ещё не загружены'} description="Личные контракты в этом разделе не отображаются."/>}</section>}
     </div><div className="dashboard-right">
-      {has('structures') && <section className="panel"><PanelHead icon={Boxes} title="Структуры" subtitle="Цитадели и POS" action="Подробнее" onAction={() => navigate('structures')}/><DataState label="Upwell" state={states.citadels} sourceName={getSourceName(overview, states.citadels)} compact/><DataState label="POS" state={states.pos} sourceName={getSourceName(overview, states.pos)} compact/><div className="structure-overview">{[...citadels.map(item => ({ item, isPos: false })), ...pos.map(item => ({ item, isPos: true }))].slice(0, 3).map(({ item, isPos }) => <StructureItem item={item} isPos={isPos} key={item.structure_id || item.starbase_id}/>)}{!citadels.length && !pos.length && <Empty title="Нет данных о структурах" description="Проверьте источник и права в EVE."/>}</div><div className="panel-bottom-line"><span>UPWELL / POS</span><span>{known('citadels') && known('pos') ? `${citadels.length} / ${pos.length}` : '—'}</span></div></section>}
+      {has('structures') && <section className="panel"><PanelHead icon={Boxes} title="Структуры" subtitle="Цитадели и POS" action="Подробнее" onAction={() => navigate('structures')}/><DataState label="Upwell" state={states.citadels} sourceName={getSourceName(overview, states.citadels)} compact/><DataState label="POS" state={states.pos} sourceName={getSourceName(overview, states.pos)} compact/><div className="structure-overview">{[...citadels.map(item => ({ item, isPos: false })), ...pos.map(item => ({ item, isPos: true }))].slice(0, 3).map(({ item, isPos }) => <StructureItem item={item} isPos={isPos} key={item.structure_id || item.starbase_id}/>)}{!citadels.length && !pos.length && <Empty title={structuresKnown && upwellCount === 0 && posCount === 0 ? 'В последнем снимке структур нет' : 'Данные о структурах не полностью загружены'} description="Состояние последней синхронизации показано выше."/>}</div><div className="panel-bottom-line"><span>UPWELL / POS</span><span>{number(upwellCount)} / {number(posCount)}</span></div></section>}
       <section className="panel"><PanelHead icon={Activity} title="Лента событий" subtitle="Изменения в корпорации" action="Все" onAction={() => navigate('events')}/>{events === null ? <Empty title="Лента событий недоступна" description="Не удалось загрузить события с сервера сайта."/> : events.length ? events.slice(0, 4).map(e => <EventRow key={e.id} event={e}/>) : <Empty title="Новых событий нет" description="События появятся после обнаружения изменений."/>}<div className="event-note"><span className="status-dot"/> Уведомления зависят от интервалов ESI</div></section>
     </div></div>
   </>
@@ -296,7 +309,8 @@ function Structures({ datasets, overview }) {
   const cit = datasets.citadels?.items || []
   const pos = datasets.pos?.items || []
   const states = [datasets.citadels?.state, datasets.pos?.state]
-  return <><SectionHead eyebrow="КОРПОРАТИВНЫЕ ДАННЫЕ / 03" title="Структуры" subtitle="Корпоративные Upwell-структуры и POS в одном разделе."/><div className="inline-notice"><CircleHelp size={17}/><span>Для Upwell отображается срок работы топлива, если он доступен через ESI. Это не количество блоков. Skyhooks и Sovereignty Hubs в этой версии не включены.</span></div><section className="panel page-panel"><PanelHead icon={Boxes} title="Инфраструктура" subtitle="Только просмотр · управление в игре недоступно"/><div className="two-states"><DataState label="Upwell" state={states[0]} sourceName={getSourceName(overview, states[0])}/><DataState label="POS" state={states[1]} sourceName={getSourceName(overview, states[1])}/></div><div className="tabs"><button className={filter === 'all' ? 'active' : ''} onClick={() => setFilter('all')}>Все <span>{cit.length + pos.length}</span></button><button className={filter === 'citadels' ? 'active' : ''} onClick={() => setFilter('citadels')}>Upwell <span>{cit.length}</span></button><button className={filter === 'pos' ? 'active' : ''} onClick={() => setFilter('pos')}>POS <span>{pos.length}</span></button></div>{(filter === 'all' || filter === 'citadels') && (cit.length ? <div className="structure-list"><div className="list-heading">ЦИТАДЕЛИ И UPWELL</div>{cit.map(item => <StructureItem item={item} key={item.structure_id}/>)}</div> : <Empty icon={Boxes} title="Нет данных Upwell" description="Проверьте авторизацию источника или дождитесь синхронизации."/>)}{(filter === 'all' || filter === 'pos') && (pos.length ? <div className="structure-list"><div className="list-heading">ЗВЁЗДНЫЕ БАЗЫ · POS</div>{pos.map(item => <StructureItem item={item} isPos key={item.starbase_id}/>)}</div> : <Empty icon={Radio} title="Нет данных POS" description="Отдельный источник с доступом к POS может потребоваться."/>)}</section></>
+  const counts = structureCounts(datasets.citadels, datasets.pos)
+  return <><SectionHead eyebrow="КОРПОРАТИВНЫЕ ДАННЫЕ / 03" title="Структуры" subtitle="Корпоративные Upwell-структуры и POS в одном разделе."/><div className="inline-notice"><CircleHelp size={17}/><span>Для Upwell отображается срок работы топлива, если он доступен через ESI. Это не количество блоков. Skyhooks и Sovereignty Hubs в этой версии не включены.</span></div><section className="panel page-panel"><PanelHead icon={Boxes} title="Инфраструктура" subtitle="Только просмотр · управление в игре недоступно"/><div className="two-states"><DataState label="Upwell" state={states[0]} sourceName={getSourceName(overview, states[0])}/><DataState label="POS" state={states[1]} sourceName={getSourceName(overview, states[1])}/></div><div className="tabs"><button className={filter === 'all' ? 'active' : ''} onClick={() => setFilter('all')}>Все <span>{number(counts.total)}</span></button><button className={filter === 'citadels' ? 'active' : ''} onClick={() => setFilter('citadels')}>Upwell <span>{number(counts.upwell)}</span></button><button className={filter === 'pos' ? 'active' : ''} onClick={() => setFilter('pos')}>POS <span>{number(counts.pos)}</span></button></div>{(filter === 'all' || filter === 'citadels') && (cit.length ? <div className="structure-list"><div className="list-heading">ЦИТАДЕЛИ И UPWELL</div>{cit.map(item => <StructureItem item={item} key={item.structure_id}/>)}</div> : <Empty icon={Boxes} title={counts.upwell === 0 ? 'В последнем снимке Upwell не найдено' : 'Данные Upwell ещё не загружены'} description={counts.upwell === 0 ? 'Это результат последней успешной загрузки; он мог устареть.' : 'Полный снимок ESI ещё не получен или недоступен. Проверьте состояние выше.'}/>)}{(filter === 'all' || filter === 'pos') && (pos.length ? <div className="structure-list"><div className="list-heading">ЗВЁЗДНЫЕ БАЗЫ · POS</div>{pos.map(item => <StructureItem item={item} isPos key={item.starbase_id}/>)}</div> : <Empty icon={Radio} title={counts.pos === 0 ? 'В последнем снимке POS не найдено' : 'Данные POS ещё не загружены'} description={counts.pos === 0 ? 'Это результат последней успешной загрузки; он мог устареть.' : 'Полный снимок ESI ещё не получен или недоступен. Проверьте состояние выше.'}/>)}</section></>
 }
 
 function Finance({ datasets, overview }) {

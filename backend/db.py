@@ -96,6 +96,9 @@ CREATE TABLE IF NOT EXISTS sync_states (
     last_snapshot_count INTEGER,
     -- After a partial cached attempt, resume with a different source if possible.
     retry_source_after INTEGER,
+    -- These cannot be reconstructed for errors stored by older versions.
+    last_attempt_at INTEGER,
+    last_error_at INTEGER,
     PRIMARY KEY (corporation_id, module)
 );
 CREATE TABLE IF NOT EXISTS records (
@@ -209,6 +212,11 @@ class Database:
                 conn.execute('ALTER TABLE sync_states ADD COLUMN last_snapshot_count INTEGER')
             if 'retry_source_after' not in sync_columns:
                 conn.execute('ALTER TABLE sync_states ADD COLUMN retry_source_after INTEGER')
+            # A previous deadline or source update is not the time of that error.
+            # Leave older rows NULL until a new attempt/recorded error occurs.
+            for column in ('last_attempt_at', 'last_error_at'):
+                if column not in sync_columns:
+                    conn.execute(f'ALTER TABLE sync_states ADD COLUMN {column} INTEGER')
             conn.execute('PRAGMA journal_mode = WAL')
             conn.execute('DELETE FROM sessions WHERE expires_at < ?', (int(time.time()),))
             conn.execute('DELETE FROM oauth_flows WHERE expires_at < ?', (int(time.time()),))

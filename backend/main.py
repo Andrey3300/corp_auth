@@ -93,7 +93,8 @@ def state_dict(row) -> dict | None:
     return {'module': row['module'], 'status': row['status'], 'last_success': row['last_success'],
             'next_allowed_at': row['next_allowed_at'], 'last_error': row['last_error'],
             'source_character_id': row['source_character_id'], 'complete': bool(row['complete']),
-            'last_snapshot_count': row['last_snapshot_count']}
+            'last_snapshot_count': row['last_snapshot_count'],
+            'last_attempt_at': row['last_attempt_at'], 'last_error_at': row['last_error_at']}
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
