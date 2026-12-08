@@ -1,8 +1,7 @@
-"""Configuration. Live mode fails closed when required secrets are missing."""
+"""Live configuration. The application fails closed without required settings."""
 from __future__ import annotations
 
 import os
-import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -16,7 +15,6 @@ load_dotenv(ROOT / '.env')
 
 @dataclass(frozen=True)
 class Settings:
-    mode: str
     database_path: str
     session_secret: str
     token_key: str
@@ -31,29 +29,27 @@ class Settings:
     start_worker: bool = True
 
     @property
-    def demo(self) -> bool:
-        return self.mode == 'demo'
+    def mode(self) -> str:
+        # Retained in API responses for older clients; there is no mode selector.
+        return 'live'
 
     @property
     def secure_cookie(self) -> bool:
-        return not self.demo and urlparse(self.public_base_url).scheme == 'https'
+        return urlparse(self.public_base_url).scheme == 'https'
 
     @property
     def sso_configured(self) -> bool:
-        return not self.demo and bool(self.client_id and self.redirect_uri)
+        return bool(self.client_id and self.redirect_uri)
 
     @classmethod
     def from_env(cls) -> 'Settings':
-        mode = os.getenv('APP_MODE', 'demo').lower().strip()
-        if mode not in ('demo', 'live'):
-            raise RuntimeError('APP_MODE должен быть demo или live')
-        demo = mode == 'demo'
-        default_db = ROOT / 'data' / ('demo.sqlite3' if demo else 'live.sqlite3')
+        # APP_MODE from older installations is deliberately ignored. A valid
+        # live configuration is always required, even if it was previously set.
+        default_db = ROOT / 'data' / 'live.sqlite3'
         settings = cls(
-            mode=mode,
-            database_path=os.getenv('DATABASE_PATH', str(default_db)),
-            session_secret=os.getenv('APP_SESSION_SECRET', '') or (secrets.token_urlsafe(48) if demo else ''),
-            token_key=os.getenv('EVE_TOKEN_KEY', '') or (Fernet.generate_key().decode() if demo else ''),
+            database_path=os.getenv('DATABASE_PATH', '').strip() or str(default_db),
+            session_secret=os.getenv('APP_SESSION_SECRET', ''),
+            token_key=os.getenv('EVE_TOKEN_KEY', ''),
             client_id=os.getenv('EVE_CLIENT_ID', '').strip(),
             redirect_uri=os.getenv('EVE_REDIRECT_URI', '').strip(),
             public_base_url=os.getenv('PUBLIC_BASE_URL', '').rstrip('/'),
@@ -68,14 +64,14 @@ class Settings:
         return settings
 
     def validate(self) -> None:
+        if not self.database_path or self.database_path == ':memory:':
+            raise RuntimeError('Для live нужна файловая база данных, а не временная база в памяти')
         try:
             Fernet(self.token_key.encode())
         except Exception as exc:
             raise RuntimeError('EVE_TOKEN_KEY должен быть действительным ключом Fernet') from exc
         if self.discord_channel_id and not self.discord_channel_id.isdigit():
             raise RuntimeError('DISCORD_CHANNEL_ID должен содержать только цифры')
-        if self.demo:
-            return
         if len(self.session_secret) < 32:
             raise RuntimeError('В live-режиме APP_SESSION_SECRET должен быть длиной не менее 32 символов')
         if not self.user_agent or 'configure ESI_USER_AGENT' in self.user_agent:

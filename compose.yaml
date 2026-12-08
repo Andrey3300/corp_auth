@@ -4,7 +4,6 @@ services:
     ports:
       - "127.0.0.1:${PORT:-8000}:8000"
     environment:
-      APP_MODE: ${APP_MODE:-demo}
       APP_SESSION_SECRET: ${APP_SESSION_SECRET:-}
       EVE_TOKEN_KEY: ${EVE_TOKEN_KEY:-}
       EVE_CLIENT_ID: ${EVE_CLIENT_ID:-}

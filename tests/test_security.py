@@ -235,7 +235,7 @@ def test_uppercase_https_still_sets_secure_cookie(tmp_path):
     from dataclasses import replace
     from tests.conftest import make_settings
 
-    settings = replace(make_settings(tmp_path / 'secure.sqlite3', mode='live'),
+    settings = replace(make_settings(tmp_path / 'secure.sqlite3'),
                        public_base_url='HTTPS://example.test', redirect_uri='HTTPS://example.test/api/auth/callback')
     settings.validate()
     assert settings.secure_cookie
@@ -258,7 +258,7 @@ def test_old_live_database_revokes_sessions_and_migrates_without_assuming_owner(
         INSERT INTO sessions VALUES ('old-session','old-user',9999999999,NULL);
     ''')
     conn.close()
-    app = create_app(make_settings(path, mode='live'))
+    app = create_app(make_settings(path))
     with app.state.db.connection() as conn:
         assert conn.execute('SELECT owner_hash FROM characters WHERE id=123').fetchone()['owner_hash'] is None
         assert conn.execute('SELECT COUNT(*) n FROM sessions').fetchone()['n'] == 0
