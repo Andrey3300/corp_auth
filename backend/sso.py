@@ -4,10 +4,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import re
 import secrets
 import threading
 import time
+from contextlib import contextmanager
 from urllib.parse import urlencode, urlparse
 
 import httpx
@@ -18,6 +20,7 @@ from .cache import cache_deadline
 from .config import Settings
 from .constants import ESI_COMPATIBILITY_DATE
 from .db import Database, audit, dump
+from .pilot_catalog import PILOT_MODULES
 from .security import digest
 
 SSO_BASE = 'https://login.eveonline.com'
@@ -25,24 +28,46 @@ ESI_BASE = 'https://esi.evetech.net'
 JWT_ISSUERS = ('https://login.eveonline.com', 'https://login.eveonline.com/', 'login.eveonline.com', 'login.eveonline.com/')
 _JWKS = {'expires': 0.0, 'keys': []}
 _JWKS_LOCK = threading.Lock()
-_REFRESH_LOCKS: dict[int, threading.RLock] = {}
-_REFRESH_LOCKS_LOCK = threading.Lock()
+# A fixed number prevents arbitrary pilot IDs in URLs from growing an unbounded
+# lock dictionary. Collisions only serialize unrelated characters temporarily.
+_REFRESH_LOCKS = tuple(threading.RLock() for _ in range(257))
+# A new OAuth code can replace a character/app grant before we learn which
+# character it belongs to. Prevent an old refresh token being used in that
+# interval. Callback exchanges serialize; normal character collections do not.
+_TOKEN_GATE = threading.Lock()
+_CALLBACK_GATE = threading.Lock()
+_PENDING_GRANTS: set[int] = set()
+# Protect the shared legacy ESI error budget across workers and UI-triggered
+# reads. The guard is process-local; the deployment is deliberately single-node.
+_ESI_BUDGET_LOCK = threading.Lock()
+_ESI_INFLIGHT = threading.BoundedSemaphore(4)
+_ESI_HOLD_UNTIL = 0.0  # monotonic clock
 
 
 def source_lock(character_id: int):
     # One process only: also held across collection and unlink/reauthorization so
     # that no in-flight token is used after unlink has completed.
-    with _REFRESH_LOCKS_LOCK:
-        return _REFRESH_LOCKS.setdefault(character_id, threading.RLock())
+    return _REFRESH_LOCKS[character_id % len(_REFRESH_LOCKS)]
 
-# Explicit read-only ESI allowlist. The only POST is the public name lookup below;
-# no browser-controlled path, scope, or URL can reach the ESI integration.
+# Explicit read-only ESI allowlist. POSTs are narrowly defined lookups, never
+# game mutations; no browser-controlled path, scope or URL reaches ESI.
 _ESI_GET_PATTERNS = tuple(re.compile(pattern) for pattern in (
     r'/characters/[0-9]+',
     r'/corporations/[0-9]+',
     r'/corporations/[0-9]+/(?:members|contracts|structures|starbases|wallets)',
     r'/corporations/[0-9]+/starbases/[0-9]+',
     r'/corporations/[0-9]+/wallets/[1-7]/(?:journal|transactions)',
+    r'/characters/[0-9]+/mail/[0-9]+',
+    r'/characters/[0-9]+/contracts/[0-9]+/(?:items|bids)',
+    r'/characters/[0-9]+/calendar/[0-9]+(?:/attendees)?',
+    r'/characters/[0-9]+/access-lists/[0-9]+',
+    r'/characters/[0-9]+/structures/mercenary-dens/[0-9]+',
+    r'/characters/[0-9]+/freelance-jobs/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/participation',
+    r'/characters/[0-9]+/mercenary-tactical-operations/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
+    r'/characters/[0-9]+/military-campaigns/objectives/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
+    r'/killmails/[0-9]+/[0-9a-f]{40}',
+    r'/universe/structures/[0-9]+',
+    *(r'/characters/[0-9]+/' + re.escape(module.path) for module in PILOT_MODULES.values()),
 ))
 
 
@@ -94,12 +119,35 @@ def _esi_403_hint(response: httpx.Response) -> str:
         return unknown
 
 
+def _note_esi_error_budget(headers):
+    global _ESI_HOLD_UNTIL
+    try:
+        remaining = int(headers.get('X-Esi-Error-Limit-Remain', ''))
+        reset = int(headers.get('X-Esi-Error-Limit-Reset', '60'))
+    except (ValueError, TypeError):
+        return
+    if remaining <= 10:
+        with _ESI_BUDGET_LOCK:
+            _ESI_HOLD_UNTIL = max(_ESI_HOLD_UNTIL, time.monotonic() + max(1, min(reset, 86400)))
+
+
 def request_json(method: str, url: str, *, headers=None, params=None, data=None, json_body=None,
                  esi_auth_request: bool = False):
     # Only callers below supply fixed service hosts; never accept a URL from the browser.
     try:
-        response = httpx.request(method, url, headers=headers, params=params, data=data, json=json_body,
-                                 timeout=httpx.Timeout(20, connect=8), follow_redirects=False)
+        if url.startswith(ESI_BASE + '/'):
+            with _ESI_INFLIGHT:
+                with _ESI_BUDGET_LOCK:
+                    wait = math.ceil(_ESI_HOLD_UNTIL - time.monotonic())
+                if wait > 0:
+                    raise ExternalError('Бюджет ошибок ESI почти исчерпан. Повторим после паузы.',
+                                        status=429, retry_after=wait)
+                response = httpx.request(method, url, headers=headers, params=params, data=data, json=json_body,
+                                         timeout=httpx.Timeout(20, connect=8), follow_redirects=False)
+                _note_esi_error_budget(response.headers)
+        else:
+            response = httpx.request(method, url, headers=headers, params=params, data=data, json=json_body,
+                                     timeout=httpx.Timeout(20, connect=8), follow_redirects=False)
     except httpx.HTTPError as exc:
         raise ExternalError('Сервис EVE недоступен. Попробуйте позже.') from exc
     if response.status_code in (420, 429):
@@ -133,15 +181,37 @@ def authorization_url(settings: Settings, db: Database, purpose: str, user_id: s
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
     encrypted = Fernet(settings.token_key.encode()).encrypt(verifier.encode()).decode()
+    issued_ms = time.time_ns() // 1_000_000
     with db.connection() as conn:
         conn.execute('DELETE FROM oauth_flows WHERE expires_at<?', (int(time.time()),))
-        conn.execute('INSERT INTO oauth_flows(state_hash,verifier_encrypted,purpose,user_id,session_hash,requested_scopes,expires_at) VALUES(?,?,?,?,?,?,?)',
-                     (digest(state), encrypted, purpose, user_id, session_hash, dump(scopes), int(time.time()) + 600))
+        # Tombstones only need to cover the lifetime of pre-deletion flows.
+        conn.execute("DELETE FROM app_metadata WHERE key LIKE 'pilot_revoked:%' AND CAST(value AS INTEGER)<?",
+                     (issued_ms - 620_000,))
+        conn.execute('INSERT INTO oauth_flows(state_hash,verifier_encrypted,purpose,user_id,session_hash,requested_scopes,expires_at,issued_at_ms) VALUES(?,?,?,?,?,?,?,?)',
+                     (digest(state), encrypted, purpose, user_id, session_hash, dump(scopes), int(time.time()) + 600, issued_ms))
     params = {'response_type': 'code', 'client_id': settings.client_id, 'redirect_uri': settings.redirect_uri,
               'state': state, 'code_challenge': challenge, 'code_challenge_method': 'S256'}
     if scopes:
         params['scope'] = ' '.join(scopes)
     return f'{SSO_BASE}/v2/oauth/authorize?{urlencode(params)}', state
+
+
+def mark_personal_removal(conn, character_id: int) -> None:
+    # A previously started callback must not recreate a deleted consent after it
+    # eventually learns the selected character. Hash the short-lived marker ID.
+    key = 'pilot_revoked:' + digest(str(character_id))
+    conn.execute('INSERT OR REPLACE INTO app_metadata(key,value) VALUES(?,?)',
+                 (key, str(time.time_ns() // 1_000_000)))
+
+
+def flow_precedes_personal_removal(conn, flow, character_id: int) -> bool:
+    key = 'pilot_revoked:' + digest(str(character_id))
+    row = conn.execute('SELECT value FROM app_metadata WHERE key=?', (key,)).fetchone()
+    issued = flow.get('issued_at_ms')
+    # Older, still-live flows used a 600 second expiration and no issue time.
+    if issued is None:
+        issued = (flow['expires_at'] - 600) * 1000
+    return bool(row and issued <= int(row['value']))
 
 
 def consume_flow(settings: Settings, db: Database, state: str, cookie_state: str):
@@ -174,6 +244,27 @@ def exchange_code(settings: Settings, code: str, verifier: str):
     if not isinstance(result, dict) or not result.get('access_token'):
         raise ExternalError('EVE SSO не вернул токен доступа.')
     return result
+
+
+@contextmanager
+def exchange_authorization(settings: Settings, code: str, verifier: str):
+    """Fence a new grant against refreshes until its DB transaction finishes.
+
+    The character is unknown before the code exchange. Never hold _TOKEN_GATE
+    while waiting for source_lock: collectors already hold that lock when they
+    refresh. Pending callbacks make those refreshes fail temporarily instead.
+    """
+    with _CALLBACK_GATE:
+        with _TOKEN_GATE:
+            tokens = exchange_code(settings, code, verifier)
+            claims = validate_access_token(settings, tokens['access_token'])
+            character_id = claims['character_id']
+            _PENDING_GRANTS.add(character_id)
+        try:
+            yield tokens, claims
+        finally:
+            with _TOKEN_GATE:
+                _PENDING_GRANTS.discard(character_id)
 
 
 def get_jwks(force: bool = False):
@@ -246,6 +337,45 @@ def esi_get(settings: Settings, path: str, token: str | None = None, params: dic
                         esi_auth_request=bool(token))
 
 
+def esi_asset_lookup(settings: Settings, character_id: int, lookup: str, item_ids: list[int], token: str):
+    """Authenticated POST lookup only: read names/coordinates, never alter items."""
+    if (lookup not in ('names', 'locations') or isinstance(character_id, bool) or
+            not isinstance(character_id, int) or not 0 < character_id < 2**63 or
+            not isinstance(token, str) or not token or not isinstance(item_ids, list) or not 1 <= len(item_ids) <= 1000 or
+            any(isinstance(i, bool) or not isinstance(i, int) or not 0 < i < 2**63 for i in item_ids) or
+            len(set(item_ids)) != len(item_ids)):
+        raise ExternalError('Этот запрос ESI не разрешён в режиме чтения.')
+    headers = {'User-Agent': settings.user_agent, 'X-Compatibility-Date': ESI_COMPATIBILITY_DATE,
+               'Accept': 'application/json', 'Authorization': 'Bearer ' + token}
+    return request_json('POST', ESI_BASE + f'/characters/{character_id}/assets/{lookup}',
+                        headers=headers, json_body=item_ids, esi_auth_request=True)
+
+
+def character_portrait(settings: Settings, character_id: int) -> tuple[bytes, str]:
+    """Proxy a fixed public image host without accepting a browser-provided URL."""
+    if isinstance(character_id, bool) or not 0 < character_id < 2**63:
+        raise ExternalError('Портрет недоступен.')
+    try:
+        with httpx.stream('GET', f'https://images.evetech.net/characters/{character_id}/portrait',
+                          params={'size': 128}, headers={'User-Agent': settings.user_agent},
+                          timeout=httpx.Timeout(15, connect=8), follow_redirects=False) as response:
+            media = response.headers.get('Content-Type', '').split(';', 1)[0].lower()
+            if response.status_code != 200 or media not in ('image/jpeg', 'image/png', 'image/webp'):
+                raise ExternalError('Портрет недоступен.')
+            chunks = []
+            size = 0
+            for chunk in response.iter_bytes():
+                size += len(chunk)
+                if size > 512 * 1024:
+                    raise ExternalError('Портрет недоступен.')
+                chunks.append(chunk)
+            if not size:
+                raise ExternalError('Портрет недоступен.')
+            return b''.join(chunks), media
+    except httpx.HTTPError as exc:
+        raise ExternalError('Портрет недоступен.') from exc
+
+
 def esi_names(settings: Settings, ids: list[int]) -> dict[int, str]:
     names: dict[int, str] = {}
     ids = list(dict.fromkeys(int(i) for i in ids if isinstance(i, int) and i > 0))
@@ -267,6 +397,30 @@ def esi_names(settings: Settings, ids: list[int]) -> dict[int, str]:
     return names
 
 
+def character_affiliation(settings: Settings, character_id: int) -> tuple[int, int]:
+    """Public read-only membership lookup (its cache is shorter than /characters).
+
+    POST is used by CCP for a batch lookup, not to change game state. Validate
+    the exact character; this result is a security input for role scoping.
+    """
+    if isinstance(character_id, bool) or not 0 < character_id < 2**63:
+        raise ExternalError('Не удалось определить корпорацию персонажа.')
+    headers = {'User-Agent': settings.user_agent, 'X-Compatibility-Date': ESI_COMPATIBILITY_DATE,
+               'Accept': 'application/json'}
+    result, response_headers = request_json('POST', ESI_BASE + '/characters/affiliation',
+                                            headers=headers, json_body=[character_id])
+    if not isinstance(result, list) or len(result) != 1 or not isinstance(result[0], dict):
+        raise ExternalError('Не удалось подтвердить корпорацию персонажа.', successful_response=True,
+                            cache_until=cache_deadline(response_headers))
+    item = result[0]
+    corp = item.get('corporation_id')
+    if (isinstance(item.get('character_id'), bool) or item.get('character_id') != character_id or isinstance(corp, bool) or
+            not isinstance(corp, int) or not 0 < corp < 2**63):
+        raise ExternalError('Не удалось подтвердить корпорацию персонажа.', successful_response=True,
+                            cache_until=cache_deadline(response_headers))
+    return corp, max(int(time.time()) + 3600, cache_deadline(response_headers))
+
+
 def character_profile(settings: Settings, character_id: int) -> dict:
     char, _ = esi_get(settings, f'/characters/{int(character_id)}')
     if not isinstance(char, dict) or not isinstance(char.get('corporation_id'), int):
@@ -279,60 +433,91 @@ def character_profile(settings: Settings, character_id: int) -> dict:
             'ticker': str(corp.get('ticker') or '')[:20]}
 
 
-def refresh_source(settings: Settings, db: Database, character_id: int, required_scope: str) -> str:
+def _refresh_character(settings: Settings, db: Database, character_id: int, required_scope: str,
+                       *, personal: bool) -> str:
+    """Refresh one character grant. Personal and corporate rows mirror rotations.
+
+    EVE may rotate refresh tokens. Two independent copies for the same character
+    must never be refreshed concurrently or left at different generations. The
+    per-character lock also serializes callback, unlink, and disabling consent.
+    """
     with source_lock(character_id):
         with db.connection() as conn:
-            row = conn.execute('SELECT s.refresh_token_encrypted,s.scopes,c.owner_hash,c.user_id FROM sources s '
-                               'JOIN characters c ON c.id=s.character_id WHERE s.character_id=? AND s.state=?',
-                               (character_id, 'ready')).fetchone()
-        if not row or required_scope not in json.loads(row['scopes']):
+            char = conn.execute('SELECT owner_hash,user_id FROM characters WHERE id=?', (character_id,)).fetchone()
+            source = conn.execute('SELECT * FROM sources WHERE character_id=?', (character_id,)).fetchone()
+            pilot = conn.execute('SELECT * FROM pilot_authorizations WHERE character_id=?', (character_id,)).fetchone()
+        if personal:
+            if not pilot or pilot['state'] != 'ready':
+                raise ExternalError('Личный доступ отключён или требует авторизации.', status=401)
+            row = source if source and source['state'] == 'ready' else pilot
+        else:
+            if not source or source['state'] != 'ready':
+                raise ExternalError('Источник нужно авторизовать заново.', status=401)
+            row = source
+        if not char or required_scope not in json.loads(row['scopes']):
             raise ExternalError('У источника отсутствует нужное разрешение ESI.', status=403)
         try:
             refresh_token = Fernet(settings.token_key.encode()).decrypt(row['refresh_token_encrypted'].encode()).decode()
         except Exception as exc:
             raise ExternalError('Не удалось расшифровать токен источника. Требуется повторная авторизация.') from exc
-        try:
-            result, _ = request_json('POST', SSO_BASE + '/v2/oauth/token',
-                                     data={'grant_type': 'refresh_token', 'refresh_token': refresh_token, 'client_id': settings.client_id},
-                                     headers={'User-Agent': settings.user_agent})
-        except ExternalError as exc:
-            if exc.status in (400, 401):
+        with _TOKEN_GATE:
+            if character_id in _PENDING_GRANTS:
+                raise ExternalError('Авторизация персонажа обновляется; повторим позднее.', retry_after=60)
+            try:
+                result, _ = request_json('POST', SSO_BASE + '/v2/oauth/token',
+                                         data={'grant_type': 'refresh_token', 'refresh_token': refresh_token, 'client_id': settings.client_id},
+                                         headers={'User-Agent': settings.user_agent})
+            except ExternalError as exc:
+                if exc.status in (400, 401):
+                    with db.connection() as conn:
+                        conn.execute("UPDATE sources SET state='reauthorize',last_error=? WHERE character_id=?",
+                                     ('Обновление токена отклонено; повторите авторизацию.', character_id))
+                        conn.execute("UPDATE pilot_authorizations SET state='reauthorize' WHERE character_id=?", (character_id,))
+                    raise ExternalError('Источник нужно авторизовать заново.', status=401,
+                                        http_status=exc.http_status) from exc
+                raise
+            if not isinstance(result, dict):
+                raise ExternalError('Не удалось обновить авторизацию персонажа.')
+            rotated = result.get('refresh_token')
+            if rotated is not None:
+                if not isinstance(rotated, str) or not rotated:
+                    raise ExternalError('EVE SSO вернул некорректный токен обновления.')
+                # Save the new generation before network-dependent JWT verification.
+                encrypted = Fernet(settings.token_key.encode()).encrypt(rotated.encode()).decode()
+                now = int(time.time())
                 with db.connection() as conn:
-                    conn.execute("UPDATE sources SET state='reauthorize',last_error=? WHERE character_id=?",
-                                 ('Обновление токена отклонено; повторите авторизацию.', character_id))
-                # Try the next candidate, rather than treating a revoked source as a global outage.
-                raise ExternalError('Источник нужно авторизовать заново.', status=401,
-                                    http_status=exc.http_status) from exc
-            raise
-        if not isinstance(result, dict):
-            raise ExternalError('Не удалось обновить авторизацию персонажа.')
-        rotated = result.get('refresh_token')
-        if rotated is not None:
-            if not isinstance(rotated, str) or not rotated:
-                raise ExternalError('EVE SSO вернул некорректный токен обновления.')
-            # Preserve a rotation as soon as the trusted HTTPS response arrives.
-            # Verification below can fail temporarily (e.g. JWKS unavailable),
-            # but no access token is used without signature and owner checks.
-            encrypted = Fernet(settings.token_key.encode()).encrypt(rotated.encode()).decode()
-            with db.connection() as conn:
-                conn.execute('UPDATE sources SET refresh_token_encrypted=?,updated_at=? WHERE character_id=?',
-                             (encrypted, int(time.time()), character_id))
+                    conn.execute('UPDATE sources SET refresh_token_encrypted=?,updated_at=? WHERE character_id=?',
+                                 (encrypted, now, character_id))
+                    conn.execute('UPDATE pilot_authorizations SET refresh_token_encrypted=?,updated_at=? WHERE character_id=?',
+                                 (encrypted, now, character_id))
         access_token = result.get('access_token')
         if not isinstance(access_token, str) or not access_token:
             raise ExternalError('Не удалось обновить авторизацию персонажа.')
         claims = validate_access_token(settings, access_token)
         if claims['character_id'] != character_id:
             raise ExternalError('Обновлённая авторизация не соответствует источнику.', status=403)
-        if not row['owner_hash'] or not secrets.compare_digest(row['owner_hash'], claims['owner_hash']):
+        if not char['owner_hash'] or not secrets.compare_digest(char['owner_hash'], claims['owner_hash']):
             with db.connection() as conn:
-                conn.execute('DELETE FROM sessions WHERE user_id=?', (row['user_id'],))
+                conn.execute('DELETE FROM sessions WHERE user_id=?', (char['user_id'],))
                 conn.execute("UPDATE sources SET state='reauthorize',last_error=? WHERE character_id=?",
                              ('Владелец персонажа не совпадает или не был подтверждён.', character_id))
-                audit(conn, row['user_id'], 'character.owner_mismatch', f'character={character_id}')
+                conn.execute("UPDATE pilot_authorizations SET state='reauthorize' WHERE character_id=?", (character_id,))
+                audit(conn, char['user_id'], 'character.owner_mismatch', f'character={character_id}')
             raise OwnerMismatch('Владелец источника изменился; требуется проверка привязки.', status=401)
-        if required_scope not in claims['scopes']:
-            raise ExternalError('Обновлённая авторизация не содержит нужного scope.', status=403)
+        now = int(time.time())
         with db.connection() as conn:
             conn.execute('UPDATE sources SET scopes=?,updated_at=? WHERE character_id=?',
-                         (dump(claims['scopes']), int(time.time()), character_id))
+                         (dump(claims['scopes']), now, character_id))
+            conn.execute('UPDATE pilot_authorizations SET scopes=?,updated_at=? WHERE character_id=?',
+                         (dump(claims['scopes']), now, character_id))
+        if required_scope not in claims['scopes']:
+            raise ExternalError('Обновлённая авторизация не содержит нужного scope.', status=403)
         return access_token
+
+
+def refresh_source(settings: Settings, db: Database, character_id: int, required_scope: str) -> str:
+    return _refresh_character(settings, db, character_id, required_scope, personal=False)
+
+
+def refresh_pilot(settings: Settings, db: Database, character_id: int, required_scope: str) -> str:
+    return _refresh_character(settings, db, character_id, required_scope, personal=True)

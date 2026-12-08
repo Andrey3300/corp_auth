@@ -89,10 +89,9 @@ def require_admin(principal: Principal) -> None:
 
 def permissions_for(db: Database, principal: Principal, corp_id: int) -> set[str]:
     """Union site grants scoped to this corporation or the one whole group."""
-    from .constants import PERMISSIONS
+    from .constants import CORPORATE_PERMISSIONS, PERMISSIONS
     if principal.is_admin:
         require_admin(principal)
-        return set(PERMISSIONS)
     with db.connection() as conn:
         rows = conn.execute('''
             SELECT permission FROM corporation_access WHERE user_id=? AND corporation_id=?
@@ -101,7 +100,10 @@ def permissions_for(db: Database, principal: Principal, corp_id: int) -> set[str
             JOIN role_permissions rp ON rp.role_id=ra.role_id
             WHERE ra.user_id=? AND (ra.corporation_id IS NULL OR ra.corporation_id=?)
         ''', (principal.user_id, corp_id, principal.user_id, corp_id)).fetchall()
-    return {r['permission'] for r in rows if r['permission'] in PERMISSIONS}
+    permissions = {r['permission'] for r in rows if r['permission'] in PERMISSIONS}
+    # Superadmin's built-in access is corporate only; viewing someone else's
+    # personal categories requires an independently assigned role in pilots.py.
+    return permissions | (set(CORPORATE_PERMISSIONS) if principal.is_admin else set())
 
 
 def require_permission(request: Request, principal: Principal, corp_id: int, permission: str) -> None:

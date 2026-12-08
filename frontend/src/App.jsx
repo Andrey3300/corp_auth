@@ -3,6 +3,8 @@ import { watchScreenRefresh } from './autoRefresh'
 import { compatibleApiResponse, compatibleSession, EXPECTED_BUILD, SERVER_MISMATCH } from './backendCompatibility'
 import { snapshotCount, structureCounts } from './structureCounts'
 import { MODULE_PERMISSIONS, initialWorkspace, isTemporaryReadError, reconcileWorkspace, restrictWorkspace, revokeWorkspace } from './workspaceData'
+import { pilotHash, pilotIdFromHash } from './pilotRoutes'
+import PilotPage from './PilotPage'
 import {
   Activity, AlertCircle, AlertTriangle, ArrowDownLeft, ArrowRight, ArrowUpRight,
   Bell, Boxes, Check, CheckCircle2, ChevronDown, ChevronRight, CircleHelp,
@@ -15,10 +17,16 @@ const MODULE_NAMES = {
   members: 'Состав', contracts: 'Контракты', citadels: 'Цитадели Upwell', pos: 'POS',
   wallets: 'Балансы кошельков', journal: 'Журнал кошелька', transactions: 'Рыночные сделки',
 }
-const PERMISSION_NAMES = { members: 'Состав', contracts: 'Контракты', structures: 'Структуры', finance: 'Финансы' }
+const PERMISSION_NAMES = {
+  members: 'Состав', contracts: 'Контракты', structures: 'Структуры', finance: 'Финансы',
+  pilot_finance: 'Пилот · личные финансы', pilot_assets: 'Пилот · активы', pilot_mail: 'Пилот · почта',
+  pilot_contacts: 'Пилот · контакты', pilot_skills: 'Пилот · навыки и клоны', pilot_activity: 'Пилот · активность',
+  pilot_location: 'Пилот · местоположение', pilot_career: 'Пилот · карьера',
+}
 const PAGES = [
   { id: 'overview', label: 'Обзор', icon: LayoutDashboard },
   { id: 'members', label: 'Состав', icon: Users, permission: 'members' },
+  { id: 'pilots', label: 'Пилоты', icon: UserRound },
   { id: 'contracts', label: 'Контракты', icon: FileText, permission: 'contracts' },
   { id: 'structures', label: 'Структуры', icon: Boxes, permission: 'structures' },
   { id: 'finance', label: 'Финансы', icon: Wallet, permission: 'finance' },
@@ -182,10 +190,15 @@ function Modal({ title, children, onClose }) {
   </div>
 }
 
+function ScopeDisclosure({ session }) {
+  if (!session.pilot_data_enabled) return null
+  return <div className="scope-disclosure"><strong>Запрашиваются личные данные: финансы, активы, почта, контакты, навыки, местоположение и активность.</strong><p>Их сможет видеть владелец и назначенные роли с отдельным правом на категорию в его корпорации. В запрос также входят корпоративные разрешения; источником персонаж становится отдельно.</p><details><summary>Показать полный список запрашиваемых прав</summary><ul>{(session.pilot_disclosure || []).map(category => <li key={category.id}><strong>{category.label}</strong><span>{category.description}</span><code>{category.scopes.join(' · ')}</code></li>)}<li><strong>Корпоративные данные</strong><span>Состав, контракты, структуры, POS и кошельки корпорации — только если этот персонаж отдельно подключён как источник.</span><code>{(session.corporate_scopes || []).join(' · ')}</code></li></ul></details><p className="scope-warning">Разрешения — только чтение. CCP попросит согласие на весь перечисленный набор либо отмену. Последние снимки и накопленная история хранятся на сервере до отвязки персонажа или явного удаления. Удаление из рабочей базы не удаляет резервные копии и не отзывает доступ в CCP.</p></div>
+}
+
 function LoginScreen({ session, startLogin, busy }) {
   return <div className="login-layout"><div className="login-art"><div className="login-brand"><BrandMark/><div><strong>КОРПУС</strong><small>КОРПОРАТИВНАЯ ПЛАТФОРМА</small></div></div><div className="login-art-copy"><span className="eyebrow">EVE ONLINE · CORPORATION PLATFORM</span><h1>Всё, что важно<br/>вашей корпорации.</h1><p>Один центр для пилотов, структур, контрактов и финансов.</p></div><span className="login-art-foot">01 / КОМАНДНЫЙ ЦЕНТР</span></div>
     <div className="login-content"><div className="login-card"><span className="eyebrow">ДОБРО ПОЖАЛОВАТЬ НА БОРТ</span><h1>Вход в КОРПУС</h1><p>Корпоративные данные EVE Online в одном месте. Без игровых действий — только просмотр.</p>
-      <button className="button button-primary button-wide" onClick={startLogin} disabled={busy || !session.sso_configured}><ExternalLink size={17}/> Войти через EVE Online</button><p className="login-hint"><ShieldCheck size={14}/> Пароль CCP вводится только на официальной странице EVE SSO.</p>
+      <button className="button button-primary button-wide" onClick={() => startLogin(false)} disabled={busy || !session.sso_configured}><ExternalLink size={17}/> Войти через EVE Online</button><ScopeDisclosure session={session}/>{session.pilot_data_enabled && <button className="text-link center-link" onClick={() => startLogin(true)} disabled={busy || !session.sso_configured}>Войти только для идентификации, без новых разрешений</button>}<p className="login-hint"><ShieldCheck size={14}/> Пароль CCP вводится только на официальной странице EVE SSO.</p>
       <div className="login-footer">КОРПУС <span>READ-ONLY · {EXPECTED_BUILD}</span></div></div></div></div>
 }
 function MfaScreen({ session, onVerified, logout, notify }) {
@@ -215,10 +228,11 @@ function MetricCard({ icon: Icon, color, label, value, unit, detail, onClick, in
   return <button className="metric-card" onClick={onClick}><div className="metric-top"><IconBox icon={Icon} color={color}/><span className="metric-index">0{index}</span></div><span className="metric-label">{label}</span><div className="metric-value">{value}<small>{unit}</small></div><div className="metric-foot"><span>{detail}</span><ArrowUpRight size={15}/></div></button>
 }
 function getSourceName(overview, state) { return overview?.sources?.find(s => s.id === state?.source_character_id)?.name }
-function MemberRow({ item, index = 0 }) {
-  const [open, setOpen] = useState(false)
+function MemberRow({ item, index = 0, openPilot }) {
   const name = item.name || `Персонаж #${item.id}`
-  return <><button type="button" className="member-row" onClick={() => setOpen(true)} aria-label={`Карточка пилота ${name}`}><span className="member-name"><Avatar name={item.name || `#${item.id}`} small variant={index}/><span><strong>{name}</strong><small>Пилот корпорации</small></span></span><span className="member-id mono" data-label="CHARACTER ID">{item.id}</span><span data-label="ПОДКЛЮЧЕНИЕ"><Badge tone={item.linked_to_site ? 'green' : 'muted'}>{item.linked_to_site ? 'Подключён' : 'Не подключён'}</Badge></span><ChevronRight className="row-chevron" size={15}/></button>{open && <Modal title={name} onClose={() => setOpen(false)}><p className="modal-intro">Персонаж найден в корпоративном списке ESI. Подключение к сайту не открывает его личные данные без отдельного разрешения.</p><dl className="detail-list"><div><dt>Character ID</dt><dd className="mono">{item.id}</dd></div><div><dt>На платформе</dt><dd>{item.linked_to_site ? 'Подключён' : 'Не подключён'}</dd></div><div><dt>Получено</dt><dd>{date(item._observed_at)}</dd></div></dl></Modal>}</>
+  return <a className="member-row" href={pilotHash(item.id)} onClick={e => {
+    if (e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) { e.preventDefault(); openPilot(item.id) }
+  }} aria-label={`Страница пилота ${name}`}><span className="member-name"><Avatar name={item.name || `#${item.id}`} small variant={index}/><span><strong>{name}</strong><small>Пилот корпорации</small></span></span><span className="member-id mono" data-label="CHARACTER ID">{item.id}</span><span data-label="ПОДКЛЮЧЕНИЕ"><Badge tone={item.linked_to_site ? 'green' : 'muted'}>{item.linked_to_site ? 'Подключён' : 'Не подключён'}</Badge></span><ChevronRight className="row-chevron" size={15}/></a>
 }
 function ContractRow({ item }) {
   const [open, setOpen] = useState(false)
@@ -247,7 +261,7 @@ function EventRow({ event }) {
   return <div className="event-row"><span className="event-icon"><Icon size={14}/></span><span className="event-copy"><strong>{event.description}</strong><small>{MODULE_NAMES[event.module] || event.module} · {relative(event.created_at)}</small></span><span className="event-time">{date(event.created_at)}</span></div>
 }
 
-function Overview({ corp, overview, datasets, events, navigate }) {
+function Overview({ corp, overview, datasets, events, navigate, openPilot }) {
   if (!overview) return <div className="loading-panel"><LoaderCircle className="spin" size={22}/> Загружаем данные корпорации…</div>
   const states = Object.fromEntries(overview.states.map(s => [s.module, s]))
   const has = p => corp.permissions.includes(p)
@@ -273,7 +287,7 @@ function Overview({ corp, overview, datasets, events, navigate }) {
     <div className="block-heading"><div><span className="eyebrow">ВАША КОРПОРАЦИЯ</span><h2>Сводка</h2></div><div className="heading-note"><span className="status-dot"/> По данным ESI</div></div>
     <div className="metrics-grid">{metrics.map((m, i) => <MetricCard key={m.to} {...m} index={i + 1} onClick={() => navigate(m.to)}/>)}</div>
     <div className="dashboard-grid"><div className="dashboard-left">
-      {has('members') && <section className="panel"><PanelHead icon={Users} title="Состав корпорации" subtitle="Участники по данным ESI" action="Весь состав" onAction={() => navigate('members')}/><DataState state={states.members} sourceName={getSourceName(overview, states.members)} compact/>{sortedMembers.length ? <><div className="table-labels members-labels"><span>ПИЛОТ</span><span>CHARACTER ID</span><span>НА САЙТЕ</span><span/></div>{sortedMembers.slice(0, 5).map((m, i) => <MemberRow item={m} index={i} key={m.id}/>)}</> : <Empty title={known('members') ? 'В списке нет участников' : 'Состав ещё не загружен'} description="Подключённые к сайту персонажи и полный состав — разные списки."/>}</section>}
+      {has('members') && <section className="panel"><PanelHead icon={Users} title="Состав корпорации" subtitle="Участники по данным ESI" action="Весь состав" onAction={() => navigate('members')}/><DataState state={states.members} sourceName={getSourceName(overview, states.members)} compact/>{sortedMembers.length ? <><div className="table-labels members-labels"><span>ПИЛОТ</span><span>CHARACTER ID</span><span>НА САЙТЕ</span><span/></div>{sortedMembers.slice(0, 5).map((m, i) => <MemberRow item={m} index={i} key={m.id} openPilot={openPilot}/>)}</> : <Empty title={known('members') ? 'В списке нет участников' : 'Состав ещё не загружен'} description="Подключённые к сайту персонажи и полный состав — разные списки."/>}</section>}
       {has('contracts') && <section className="panel"><PanelHead icon={FileText} title="Корпоративные контракты" subtitle="Последние доступные записи" action="Все контракты" onAction={() => navigate('contracts')}/><DataState state={states.contracts} sourceName={getSourceName(overview, states.contracts)} compact/>{sortedContracts.length ? <div>{sortedContracts.slice(0, 4).map(c => <ContractRow item={c} key={c.contract_id}/>)}</div> : <Empty title={known('contracts') ? 'Контрактов не найдено' : 'Контракты ещё не загружены'} description="Личные контракты в этом разделе не отображаются."/>}</section>}
     </div><div className="dashboard-right">
       {has('structures') && <section className="panel"><PanelHead icon={Boxes} title="Структуры" subtitle="Цитадели и POS" action="Подробнее" onAction={() => navigate('structures')}/><DataState label="Upwell" state={states.citadels} sourceName={getSourceName(overview, states.citadels)} compact/><DataState label="POS" state={states.pos} sourceName={getSourceName(overview, states.pos)} compact/><div className="structure-overview">{[...citadels.map(item => ({ item, isPos: false })), ...pos.map(item => ({ item, isPos: true }))].slice(0, 3).map(({ item, isPos }) => <StructureItem item={item} isPos={isPos} key={item.structure_id || item.starbase_id}/>)}{!citadels.length && !pos.length && <Empty title={structuresKnown && upwellCount === 0 && posCount === 0 ? 'В последнем снимке структур нет' : 'Данные о структурах не полностью загружены'} description="Состояние последней синхронизации показано выше."/>}</div><div className="panel-bottom-line"><span>UPWELL / POS</span><span>{number(upwellCount)} / {number(posCount)}</span></div></section>}
@@ -282,14 +296,14 @@ function Overview({ corp, overview, datasets, events, navigate }) {
   </>
 }
 
-function Members({ data, overview }) {
+function Members({ data, overview, openPilot }) {
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')
   const [visible, setVisible] = useState(30)
   const all = data?.items || []
   const items = useMemo(() => [...all].filter(m => `${m.name || ''} ${m.id}`.toLowerCase().includes(query.toLowerCase().trim()) && (filter === 'all' || (filter === 'linked' ? m.linked_to_site : !m.linked_to_site))).sort((a, b) => (a.name || String(a.id)).localeCompare(b.name || String(b.id))), [all, query, filter])
   const linked = all.filter(m => m.linked_to_site).length
-  return <><SectionHead eyebrow="КОРПОРАТИВНЫЕ ДАННЫЕ / 01" title="Состав корпорации" subtitle="Полный список участников из ESI и их связь с платформой."/><div className="page-stat-strip"><div><span>ВСЕГО В СОСТАВЕ</span><strong>{data?.state?.last_success ? number(all.length) : '—'}</strong></div><div><span>ПОДКЛЮЧЕНО К САЙТУ</span><strong>{data?.state?.last_success ? number(linked) : '—'}</strong></div><div><span>БЕЗ ПОДКЛЮЧЕНИЯ</span><strong>{data?.state?.last_success ? number(all.length - linked) : '—'}</strong></div></div><section className="panel page-panel"><PanelHead icon={Users} title="Пилоты корпорации" subtitle="Связь с сайтом не означает доступ к личным данным"/><DataState state={data?.state} sourceName={getSourceName(overview, data?.state)}/><div className="filters"><label className="search-field"><Search size={16}/><span className="sr-only">Поиск пилота</span><input placeholder="Поиск по имени или ID" value={query} onChange={e => { setQuery(e.target.value); setVisible(30) }}/></label><label className="select-field"><SlidersHorizontal size={15}/><span className="sr-only">Статус подключения</span><select value={filter} onChange={e => { setFilter(e.target.value); setVisible(30) }}><option value="all">Все пилоты</option><option value="linked">Подключённые</option><option value="unlinked">Не подключённые</option></select><ChevronDown size={14}/></label><span className="filter-count">Найдено: {items.length}</span></div>{items.length ? <><div className="table-labels members-labels"><span>ПИЛОТ</span><span>CHARACTER ID</span><span>НА САЙТЕ</span><span/></div>{items.slice(0, visible).map((m, i) => <MemberRow item={m} key={m.id} index={i}/>)}{visible < items.length && <button className="show-more" onClick={() => setVisible(v => v + 30)}>Показать ещё <ChevronDown size={15}/></button>}</> : <Empty icon={Users} title={all.length ? 'Ничего не найдено' : data?.state?.last_success ? 'В составе нет участников' : 'Состав ещё не загружен'} description={all.length ? 'Попробуйте изменить запрос или фильтр.' : 'Нужен персонаж-источник с доступом к составу корпорации.'}/>}</section></>
+  return <><SectionHead eyebrow="КОРПОРАТИВНЫЕ ДАННЫЕ / 01" title="Состав корпорации" subtitle="Полный список участников из ESI и их связь с платформой."/><div className="page-stat-strip"><div><span>ВСЕГО В СОСТАВЕ</span><strong>{data?.state?.last_success ? number(all.length) : '—'}</strong></div><div><span>ПОДКЛЮЧЕНО К САЙТУ</span><strong>{data?.state?.last_success ? number(linked) : '—'}</strong></div><div><span>БЕЗ ПОДКЛЮЧЕНИЯ</span><strong>{data?.state?.last_success ? number(all.length - linked) : '—'}</strong></div></div><section className="panel page-panel"><PanelHead icon={Users} title="Пилоты корпорации" subtitle="Связь с сайтом не означает доступ к личным данным"/><DataState state={data?.state} sourceName={getSourceName(overview, data?.state)}/><div className="filters"><label className="search-field"><Search size={16}/><span className="sr-only">Поиск пилота</span><input placeholder="Поиск по имени или ID" value={query} onChange={e => { setQuery(e.target.value); setVisible(30) }}/></label><label className="select-field"><SlidersHorizontal size={15}/><span className="sr-only">Статус подключения</span><select value={filter} onChange={e => { setFilter(e.target.value); setVisible(30) }}><option value="all">Все пилоты</option><option value="linked">Подключённые</option><option value="unlinked">Не подключённые</option></select><ChevronDown size={14}/></label><span className="filter-count">Найдено: {items.length}</span></div>{items.length ? <><div className="table-labels members-labels"><span>ПИЛОТ</span><span>CHARACTER ID</span><span>НА САЙТЕ</span><span/></div>{items.slice(0, visible).map((m, i) => <MemberRow item={m} key={m.id} index={i} openPilot={openPilot}/>)}{visible < items.length && <button className="show-more" onClick={() => setVisible(v => v + 30)}>Показать ещё <ChevronDown size={15}/></button>}</> : <Empty icon={Users} title={all.length ? 'Ничего не найдено' : data?.state?.last_success ? 'В составе нет участников' : 'Состав ещё не загружен'} description={all.length ? 'Попробуйте изменить запрос или фильтр.' : 'Нужен персонаж-источник с доступом к составу корпорации.'}/>}</section></>
 }
 
 function Contracts({ data, overview }) {
@@ -339,22 +353,56 @@ function Events({ events }) {
   return <><SectionHead eyebrow="МОНИТОРИНГ" title="Лента событий" subtitle="Изменения, обнаруженные во время синхронизации."/><div className="inline-notice"><CircleHelp size={17}/><span>События появляются после следующего успешного опроса ESI, а не мгновенно. Начальная загрузка используется как исходное состояние.</span></div><section className="panel page-panel"><PanelHead icon={Activity} title="Последние события" subtitle="До 100 последних событий"/>{events.length ? events.map(e => <div key={e.id}><EventRow event={e}/><div className="delivery-label">Discord: {({ sent: 'отправлено', pending: 'в очереди', sending: 'отправляется', failed: 'ошибка', uncertain: 'доставка не подтверждена', not_configured: 'не настроен' })[e.delivery_state] || e.delivery_state}{e.delivery_error ? ` · ${e.delivery_error}` : ''}</div></div>) : <Empty icon={Activity} title="Событий пока нет" description="Здесь будут изменения состава, контрактов и состояний структур."/>}</section></>
 }
 
-function Characters({ session, refreshSession, notify, startAuth, openSource, busy }) {
+function Characters({ session, refreshSession, notify, startAuth, openSource, openPilot, busy }) {
   async function primary(id) {
     try { await api(`/api/me/characters/${id}/primary`, { method: 'POST', csrf: session.csrf }); await refreshSession(); notify('Основной персонаж изменён') } catch (err) { notify(err.message, 'error') }
   }
   async function unlink(c) {
-    if (!window.confirm(`Отвязать ${c.name}? Используемый им токен источника будет удалён.`)) return
+    if (!window.confirm(`Отвязать ${c.name}? Личные снимки, архив и токен источника будут удалены из рабочей базы. Резервные копии и доступ в CCP управляются отдельно.${session.characters.length === 1 ? ' Это последний персонаж: аккаунт сайта будет удалён и вход завершится.' : ''}`)) return
     try { await api(`/api/me/characters/${c.id}`, { method: 'DELETE', csrf: session.csrf }); await refreshSession(); notify(`${c.name} отвязан`) } catch (err) { notify(err.message, 'error') }
   }
-  return <><SectionHead eyebrow="ЛИЧНЫЙ КАБИНЕТ" title="Мои персонажи" subtitle="Одна учётная запись, все ваши персонажи EVE." right={<button className="button button-primary" disabled={busy} onClick={() => startAuth('link')}><Plus size={16}/> Привязать персонажа</button>}/><div className="inline-notice"><Shield size={17}/><span>Каждый персонаж подтверждается отдельно через EVE SSO. Вход и привязка не предоставляют доступ к личным данным без соответствующего разрешения.</span></div><div className="character-grid">{session.characters.map((c, i) => <section className="character-card" key={c.id}><div className="character-card-top"><Avatar name={c.name} variant={i}/>{c.is_primary && <Badge tone="gold" dot={false}>ОСНОВНОЙ</Badge>}</div><h3>{c.name}</h3><p>{c.corporation_name || (c.corporation_id ? `Корпорация #${c.corporation_id}` : 'Корпорация не определена')}</p><div className="character-details"><div><span>CHARACTER ID</span><strong className="mono">{c.id}</strong></div><div><span>ИСТОЧНИК ESI</span><strong>{c.source_state === 'ready' ? 'Авторизован' : c.source_state === 'reauthorize' ? 'Требует авторизации' : 'Не подключён'}</strong></div></div>{c.scopes?.length > 0 && <p className="scope-summary">Разрешений ESI: {c.scopes.length} · обновлено {relative(c.source_updated_at)}</p>}<div className="character-actions">{!c.is_primary && <button className="text-link" onClick={() => primary(c.id)}><Star size={14}/> Сделать основным</button>}{session.user.is_admin && <button className="text-link" onClick={openSource}><Database size={14}/> Источник</button>}<button className="text-link danger-link" onClick={() => unlink(c)}><Trash2 size={14}/> Отвязать</button></div></section>)}</div><div className="subtle-footnote"><ShieldCheck size={15}/> Количество персонажей в рабочем режиме не ограничено небольшим фиксированным числом.</div></>
+  const sourceLabel = state => ({ ready: 'Авторизован', reauthorize: 'Требует авторизации' })[state] || 'Не подключён'
+  return <><SectionHead eyebrow="ЛИЧНЫЙ КАБИНЕТ" title="Мои персонажи" subtitle="Одна учётная запись, все ваши персонажи EVE." right={<button className="button button-primary" disabled={busy} onClick={() => startAuth('link')}><Plus size={16}/> Привязать персонажа</button>}/><ScopeDisclosure session={session}/>{session.pilot_data_enabled && <button className="text-link" disabled={busy} onClick={() => startAuth('link', [], true)}>Привязать только для идентификации</button>}<div className="inline-notice"><Shield size={17}/><span>Каждый персонаж подтверждается отдельно через EVE SSO. Закрытые данные доступны только после согласия и в пределах назначенных прав. Корпоративный источник отдельно подключает администратор сайта.</span></div><div className="character-grid">{session.characters.map((c, i) => <section className="character-card" key={c.id}><div className="character-card-top"><Avatar name={c.name} variant={i}/>{c.is_primary && <Badge tone="gold" dot={false}>ОСНОВНОЙ</Badge>}</div><h3>{c.name}</h3><p>{c.corporation_name || (c.corporation_id ? `Корпорация #${c.corporation_id}` : 'Корпорация не определена')}</p><div className="character-details"><div><span>CHARACTER ID</span><strong className="mono">{c.id}</strong></div><div><span>ИСТОЧНИК ESI</span><strong>{sourceLabel(c.source_state)}</strong></div></div>{c.scopes?.length > 0 && <p className="scope-summary">Разрешений источника ESI: {c.scopes.length} · обновлено {relative(c.source_updated_at)}</p>}<div className="character-actions"><button className="text-link" onClick={() => openPilot(c.id)}><UserRound size={14}/> Страница пилота</button>{!c.is_primary && <button className="text-link" onClick={() => primary(c.id)}><Star size={14}/> Сделать основным</button>}{session.user.is_admin && <button className="text-link" disabled={busy} onClick={openSource}><Database size={14}/> Источник</button>}<button className="text-link danger-link" onClick={() => unlink(c)}><Trash2 size={14}/> Отвязать</button></div></section>)}</div><div className="subtle-footnote"><ShieldCheck size={15}/> Каждый дополнительный персонаж подтверждается владельцем отдельно.</div></>
+}
+
+function PilotDirectory({ openPilot, screenRevision }) {
+  const [offset, setOffset] = useState(0)
+  const [result, setResult] = useState(null)
+  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [revision, setRevision] = useState(0)
+  useEffect(() => {
+    const timer = setInterval(() => { if (!document.hidden) setRevision(value => value + 1) }, 30000)
+    return () => clearInterval(timer)
+  }, [])
+  useEffect(() => {
+    const controller = new AbortController()
+    setLoading(true)
+    api(`/api/pilots?offset=${offset}&limit=50`, { signal: controller.signal, onRefusal: () => setResult(null) })
+      .then(value => {
+        if (!value || !Array.isArray(value.items) || !Number.isInteger(value.total)) throw new Error('Сервер вернул некорректный список.')
+        value.items.forEach(item => { pilotHash(item.id); if (typeof item.name !== 'string') throw new Error('Некорректный пилот.') })
+        if (!controller.signal.aborted) { setResult(value); setError('') }
+      })
+      .catch(err => { if (!controller.signal.aborted) { setResult(null); setError(err.message) } })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
+    return () => controller.abort()
+  }, [offset, screenRevision, revision])
+  return <><SectionHead eyebrow="ЛИЧНЫЕ ДАННЫЕ" title="Пилоты" subtitle="Ваши персонажи и пилоты, доступные по назначенной роли и согласию владельца."/>
+    <div className="inline-notice"><ShieldCheck size={17}/><span>Доступ к составу и личным категориям — отдельные разрешения. Чужие пилоты показываются только при действующем согласии и подтверждении корпорации; ваши персонажи видны всегда.</span></div>
+    <section className="panel page-panel"><PanelHead icon={UserRound} title="Доступные страницы" subtitle="Доступ к каждому разделу проверяется отдельно"/>
+      {loading && !result ? <div className="loading-panel"><LoaderCircle className="spin" size={20}/> Загружаем список…</div> : error ? <Empty title="Список недоступен" description={error} action={<button className="button button-secondary" onClick={() => setRevision(v => v + 1)}>Повторить</button>}/> : result?.items.length ? <>
+        {result.items.map((item, index) => <a className="pilot-directory-row" key={item.id} href={pilotHash(item.id)} onClick={event => { if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) { event.preventDefault(); openPilot(item.id) } }}><Avatar name={item.name} small variant={index}/><span><strong>{item.name}</strong><small>{item.corporation_name || 'Корпорация не определена'} · #{item.id}</small></span><Badge tone={item.owned ? 'gold' : 'green'}>{item.owned ? 'Владелец' : 'По роли'}</Badge><ChevronRight size={16}/></a>)}
+        <div className="pilot-pagination"><button className="button button-secondary" disabled={offset === 0 || loading} onClick={() => setOffset(value => Math.max(0, value - 50))}>Назад</button><span>{offset + 1}–{Math.min(offset + 50, result.total)} из {result.total}</span><button className="button button-secondary" disabled={offset + 50 >= result.total || loading} onClick={() => setOffset(value => value + 50)}>Дальше</button></div>
+      </> : <Empty title="Доступных пилотов нет" description="Привяжите своего персонажа или обратитесь к администратору за ролью."/>}
+    </section></>
 }
 
 function Sources({ corp, overview, openSource }) {
   const sources = overview?.sources || []
   return <><SectionHead eyebrow="ПОДКЛЮЧЕНИЯ" title="Источники ESI" subtitle="Персонажи, предоставившие корпоративные разрешения." right={<button className="button button-primary" onClick={openSource}><Plus size={16}/> Подключить источник</button>}/><div className="inline-notice"><ShieldCheck size={17}/><span>Права сайта, разрешения ESI и игровые роли — разные вещи. Для каждого раздела нужен персонаж с подходящим scope и реальными правами в EVE. Можно подключить несколько источников и резервных персонажей.</span></div><section className="panel page-panel"><PanelHead icon={Database} title={corp ? `Источники · ${corp.name}` : 'Источники корпорации'} subtitle="Состояние авторизации не гарантирует доступ к каждому endpoint"/>{sources.length ? sources.map(s => <div className="source-row" key={s.id}><Avatar name={s.name} small/><div className="source-copy"><strong>{s.name}</strong><small>#{s.id} · {s.scopes.length} разрешений · обновлён {relative(s.updated_at)}</small><div className="scopes">{s.scopes.map(scope => <span key={scope}>{scope}</span>)}</div></div><Badge tone={s.state === 'ready' ? 'green' : 'gold'}>{s.state === 'ready' ? 'Авторизован' : 'Требует внимания'}</Badge></div>) : <Empty icon={Database} title="Источники не подключены" description="Сначала привяжите персонажа к своей учётной записи, затем подтвердите нужные разрешения через SSO." action={<button className="button button-secondary" onClick={openSource}><Plus size={15}/> Подключить источник</button>}/>}</section><section className="panel page-panel"><PanelHead icon={Activity} title="Состояние разделов" subtitle="Последняя успешная синхронизация и источник"/>{overview?.states?.length ? overview.states.map(s => <div className="sync-row" key={s.module}><strong>{MODULE_NAMES[s.module] || s.module}</strong><DataState state={s} sourceName={getSourceName(overview, s)}/></div>) : <Empty title="Синхронизация не запускалась" description="После подключения источника здесь появится состояние разделов."/>}</section></>
 }
-function SourceModal({ startAuth, onClose }) {
+function SourceModal({ startAuth, onClose, session }) {
   const choices = [
     { key: 'members', label: 'Состав корпорации', desc: 'Список участников' },
     { key: 'contracts', label: 'Корпоративные контракты', desc: 'Список контрактов корпорации' },
@@ -365,10 +413,11 @@ function SourceModal({ startAuth, onClose }) {
   const [selected, setSelected] = useState(['members'])
   const toggle = key => setSelected(prev => prev.includes(key) ? prev.filter(x => x !== key) : [...prev, key])
   const proceed = () => {
-    const modules = selected.flatMap(s => s === 'finance' ? ['wallets','journal','transactions'] : [s])
+    const modules = session.pilot_data_enabled ? ['members', 'contracts', 'citadels', 'pos', 'wallets', 'journal', 'transactions']
+      : selected.flatMap(s => s === 'finance' ? ['wallets','journal','transactions'] : [s])
     startAuth('source', modules)
   }
-  return <Modal title="Подключить источник ESI" onClose={onClose}><p className="modal-intro">Выберите только нужные разделы. В EVE SSO выберите персонажа, который уже привязан к вашему аккаунту и состоит в нужной корпорации.</p><div className="choice-list">{choices.map(c => <label className="choice" key={c.key}><input type="checkbox" checked={selected.includes(c.key)} onChange={() => toggle(c.key)}/><span className="choice-text"><strong>{c.label}</strong><small>{c.desc}</small></span></label>)}</div><div className="modal-warning"><AlertCircle size={16}/> Повторная авторизация заменит прежний набор разрешений выбранного персонажа.</div><div className="modal-actions"><button className="button button-secondary" onClick={onClose}>Отмена</button><button className="button button-primary" onClick={proceed} disabled={!selected.length}>Продолжить в EVE SSO <ArrowRight size={15}/></button></div></Modal>
+  return <Modal title={'Подключить источник ESI'} onClose={onClose}><p className="modal-intro">В EVE SSO выберите только своего персонажа, который уже привязан к вашей учётной записи и состоит в нужной корпорации. Его владелец сам подтверждает разрешения; пароль CCP сайту не передаётся.</p>{session.pilot_data_enabled ? <ScopeDisclosure session={session}/> : <div className="choice-list">{choices.map(c => <label className="choice" key={c.key}><input type="checkbox" checked={selected.includes(c.key)} onChange={() => toggle(c.key)}/><span className="choice-text"><strong>{c.label}</strong><small>{c.desc}</small></span></label>)}</div>}<div className="modal-warning"><AlertCircle size={16}/> Источник начнёт использоваться сразу. Повторная авторизация заменяет прежний набор разрешений персонажа; при отключённых личных данных это может потребовать их повторного согласия.</div><div className="modal-actions"><button className="button button-secondary" onClick={onClose}>Отмена</button><button className="button button-primary" onClick={proceed} disabled={!session.pilot_data_enabled && !selected.length}>Продолжить в EVE SSO <ArrowRight size={15}/></button></div></Modal>
 }
 
 function Admin({ session, corps, notify }) {
@@ -425,7 +474,7 @@ function Integrations({ session, notify }) {
   return <><SectionHead eyebrow="ПОДКЛЮЧЕНИЯ" title="Интеграции" subtitle="Каналы доставки событий корпоративной группы."/><div className="integration-grid"><section className="integration-card"><div className="integration-top"><span className="discord-icon"><Bell size={21}/></span><Badge tone={status?.discord_configured ? 'green' : 'muted'}>{status?.discord_configured ? 'Настроен' : 'Не настроен'}</Badge></div><h3>Discord</h3><p>Основной канал: бот публикует обнаруженные события в выбранном канале сервера.</p><div className="integration-details"><span>КАНАЛ</span><strong>{status?.discord_channel_id || 'Не указан'}</strong></div><button className="button button-secondary" onClick={test} disabled={busy}><Bell size={15}/> Тестовое сообщение</button><small className="integration-hint">Настройка токена бота и ID канала выполняется на сервере. Секреты не вводятся на этой странице.</small></section><section className="integration-card muted-card"><div className="integration-top"><span className="integration-icon"><Radio size={21}/></span><Badge tone="muted">Не подключён</Badge></div><h3>Telegram</h3><p>Резервный канал уведомлений. Срок его включения ещё не согласован.</p><div className="integration-details"><span>СТАТУС</span><strong>Не реализован</strong></div></section></div><div className="inline-notice"><AlertCircle size={17}/><span>При сетевом сбое доставка может остаться неподтверждённой; автоматический повтор таких сообщений отключён, чтобы не создавать дубликаты. Статус доступен в ленте событий.</span></div></>
 }
 
-function CorpWorkspace({ corp, session, view, navigate, notify, openSource, refreshSession, startAuth, allCorps, screenRevision, onCorporateDenied, busy }) {
+function CorpWorkspace({ corp, session, view, navigate, openPilot, notify, openSource, refreshSession, startAuth, allCorps, screenRevision, onCorporateDenied, busy }) {
   const [workspace, setWorkspace] = useState(initialWorkspace)
   const [refreshing, setRefreshing] = useState(false)
   const [revision, setRevision] = useState(0)
@@ -509,16 +558,16 @@ function CorpWorkspace({ corp, session, view, navigate, notify, openSource, refr
   if (blocked && !['characters', 'admin', 'integrations'].includes(view)) page = <Empty title="Нет доступа к корпорации" description="Данные скрыты до подтверждения доступа."/>
   else if (activePage.permission && !effectiveCorp.permissions.includes(activePage.permission)) page = <Empty title="Раздел недоступен" description="Администратор может выдать разрешение для этой корпорации."/>
   else if (activePage.admin && !session.user.is_admin) page = <Empty title="Раздел недоступен" description="Требуются права администратора."/>
-  else if (view === 'members') page = datasets.members ? <Members data={datasets.members} overview={overview}/> : notLoaded('Состав недоступен')
+  else if (view === 'members') page = datasets.members ? <Members data={datasets.members} overview={overview} openPilot={openPilot}/> : notLoaded('Состав недоступен')
   else if (view === 'contracts') page = datasets.contracts ? <Contracts data={datasets.contracts} overview={overview}/> : notLoaded('Контракты недоступны')
   else if (view === 'structures') page = datasets.citadels || datasets.pos ? <Structures datasets={datasets} overview={overview}/> : notLoaded('Структуры недоступны')
   else if (view === 'finance') page = datasets.wallets || datasets.journal || datasets.transactions ? <Finance datasets={datasets} overview={overview}/> : notLoaded('Финансы недоступны')
   else if (view === 'events') page = events !== null ? <Events events={events}/> : notLoaded('Лента событий недоступна')
-  else if (view === 'characters') page = <Characters session={session} refreshSession={refreshSession} notify={notify} startAuth={startAuth} openSource={openSource} busy={busy}/>
+  else if (view === 'characters') page = <Characters session={session} refreshSession={refreshSession} notify={notify} startAuth={startAuth} openSource={openSource} openPilot={openPilot} busy={busy}/>
   else if (view === 'sources') page = overview ? <Sources corp={corp} overview={overview} openSource={openSource}/> : notLoaded('Источники недоступны')
   else if (view === 'admin') page = <Admin session={session} corps={allCorps} notify={notify}/>
   else if (view === 'integrations') page = <Integrations session={session} notify={notify}/>
-  else page = overview ? <Overview corp={effectiveCorp} overview={overview} datasets={datasets} events={events} navigate={navigate}/> : notLoaded('Обзор недоступен')
+  else page = overview ? <Overview corp={effectiveCorp} overview={overview} datasets={datasets} events={events} navigate={navigate} openPilot={openPilot}/> : notLoaded('Обзор недоступен')
   return <><div className="content-heading"><div><div className="breadcrumbs"><span>КОРПОРАТИВНЫЙ ЦЕНТР</span><ChevronRight size={13}/><b>{activePage.label.toUpperCase()}</b></div><h1>{view === 'overview' ? 'Обзор корпорации' : activePage.label}</h1><p>{view === 'overview' ? <>С возвращением, <strong>{session.user.name}</strong> <span className="hello-star">✦</span></> : corp.name + (corp.ticker ? ` · [${corp.ticker}]` : '')}</p></div><div className="content-heading-actions"><span className="heading-date"><Clock3 size={14}/> {date(Date.now() / 1000, false)}</span><button className="button button-secondary sync-button" onClick={runSync} disabled={refreshing}><RefreshCw size={15} className={refreshing ? 'spin' : ''}/> {session.user.is_admin ? 'Обновить данные' : 'Обновить экран'}</button></div></div>{error && <div className="inline-notice error-notice" role="alert"><AlertCircle size={17}/><span>{error}</span><button onClick={() => setRevision(r => r + 1)}>Повторить</button></div>}{page}<div className="subtle-footnote"><RefreshCw size={13}/><span>Экран обновляется каждые 5 минут в активной вкладке; получение из ESI зависит от кеша и доступа.</span></div><footer className="footer"><span>© КОРПУС · CORPORATION PLATFORM</span><span><ShieldCheck size={13}/> ДАННЫЕ EVE — ТОЛЬКО ДЛЯ ЧТЕНИЯ</span></footer></>
 }
 
@@ -526,7 +575,8 @@ function App() {
   const [session, setSession] = useState(null)
   const [corps, setCorps] = useState([])
   const [corpId, setCorpId] = useState(null)
-  const [view, setView] = useState(() => ALL_PAGES.some(p => p.id === window.location.hash.slice(1)) ? window.location.hash.slice(1) : 'overview')
+  const [view, setView] = useState(() => pilotIdFromHash(window.location.hash) ? 'pilot' : ALL_PAGES.some(p => p.id === window.location.hash.slice(1)) ? window.location.hash.slice(1) : 'overview')
+  const [pilotId, setPilotId] = useState(() => pilotIdFromHash(window.location.hash))
   const [toast, setToast] = useState(null)
   const [busy, setBusy] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
@@ -667,11 +717,31 @@ function App() {
       setScreenRevision(r => r + 1)
     })
   }, [session?.authenticated, session?.user?.needs_mfa, session?.user?.id, session?.user?.is_admin, loadCorps])
-  const navigate = page => { setView(page); history.replaceState({}, '', `${location.pathname}${location.search}#${page}`); window.scrollTo({ top: 0, behavior: 'smooth' }) }
-  const startAuth = async (purpose, modules = []) => {
+  useEffect(() => {
+    const fromHash = () => {
+      const id = pilotIdFromHash(location.hash)
+      setPilotId(id)
+      const page = location.hash.slice(1)
+      setView(id ? 'pilot' : ALL_PAGES.some(p => p.id === page) ? page : 'overview')
+    }
+    window.addEventListener('popstate', fromHash)
+    window.addEventListener('hashchange', fromHash)
+    return () => { window.removeEventListener('popstate', fromHash); window.removeEventListener('hashchange', fromHash) }
+  }, [])
+  const navigate = page => {
+    setPilotId(null); setView(page)
+    history.pushState({}, '', `${location.pathname}${location.search}#${page}`)
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+  const openPilot = id => {
+    setPilotId(id); setView('pilot')
+    history.pushState({}, '', `${location.pathname}${location.search}${pilotHash(id)}`)
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+  const startAuth = async (purpose, modules = [], basic = false) => {
     setBusy(true)
     try {
-      const data = await api('/api/auth/start', { method: 'POST', body: { purpose, modules }, csrf: session?.csrf })
+      const data = await api('/api/auth/start', { method: 'POST', body: { purpose, modules, basic }, csrf: session?.csrf })
       const destination = new URL(data.url)
       if (destination.protocol !== 'https:' || destination.hostname !== 'login.eveonline.com') throw new Error('Неверный адрес EVE SSO')
       window.location.assign(destination.href)
@@ -685,7 +755,7 @@ function App() {
   let body
   if (bootError) body = <div className="single-screen"><div className="mfa-card"><AlertTriangle size={26}/><h1>Сервер недоступен</h1><p>{bootError}</p><button className="button button-primary" onClick={() => location.reload()}>Повторить</button></div></div>
   else if (!session) body = <div className="single-screen splash"><BrandMark size={45}/><LoaderCircle className="spin" size={19}/></div>
-  else if (!session.authenticated) body = <LoginScreen session={session} startLogin={() => startAuth('login')} busy={busy}/>
+  else if (!session.authenticated) body = <LoginScreen session={session} startLogin={basic => startAuth('login', [], basic)} busy={busy}/>
   else if (session.user.needs_mfa) body = <MfaScreen session={session} onVerified={refreshSession} logout={logout} notify={notify}/>
   else body = <div className="app-shell">
     <Sidebar session={session} corp={corp} corps={corps} setCorp={setCorpId} view={view} navigate={navigate} logout={logout} open={menuOpen} setOpen={setMenuOpen}/>
@@ -695,13 +765,13 @@ function App() {
         {corpsError && <div className="inline-notice error-notice" role="alert"><AlertCircle size={17}/><span>{corpsError.temporary
           ? `Не удалось обновить список корпораций: ${corpsError.message} ${corps.length ? 'Показаны ранее полученные данные; права могли измениться.' : ''}`
           : corpsError.corporate ? 'Доступ к корпорации не подтверждён. Её данные скрыты.' : `Не удалось получить доступ к списку корпораций: ${corpsError.message} Данные скрыты.`}</span><button onClick={() => { loadCorps(); setScreenRevision(r => r + 1) }}>Повторить</button></div>}
-        {corp ? <CorpWorkspace key={`${session.mode}:${session.user.id}:${session.user.is_admin}:${corp.id}`} corp={corp} session={session} view={view} navigate={navigate} notify={notify} openSource={() => setSourceOpen(true)} refreshSession={refreshSession} startAuth={startAuth} allCorps={corps} screenRevision={screenRevision} onCorporateDenied={handleCorporateDenied} busy={busy}/> : <>
+        {view === 'pilot' && pilotId ? <PilotPage key={`${session.user.id}:${pilotId}`} id={pilotId} session={session} api={api} navigate={navigate} startAuth={startAuth} notify={notify} screenRevision={screenRevision} busy={busy}/> : view === 'pilots' ? <PilotDirectory key={session.user.id} openPilot={openPilot} screenRevision={screenRevision}/> : corp ? <CorpWorkspace key={`${session.mode}:${session.user.id}:${session.user.is_admin}:${corp.id}`} corp={corp} session={session} view={view} navigate={navigate} openPilot={openPilot} notify={notify} openSource={() => setSourceOpen(true)} refreshSession={refreshSession} startAuth={startAuth} allCorps={corps} screenRevision={screenRevision} onCorporateDenied={handleCorporateDenied} busy={busy}/> : <>
           <div className="content-heading"><div><div className="breadcrumbs"><span>КОРПОРАТИВНЫЙ ЦЕНТР</span><ChevronRight size={13}/><b>{(ALL_PAGES.find(p => p.id === view)?.label || 'Обзор').toUpperCase()}</b></div><h1>{ALL_PAGES.find(p => p.id === view)?.label || 'Обзор'}</h1><p>Единая корпоративная группа</p></div></div>
-          {view === 'characters' ? <Characters session={session} refreshSession={refreshSession} notify={notify} startAuth={startAuth} openSource={() => setSourceOpen(true)} busy={busy}/> : view === 'admin' && session.user.is_admin ? <Admin session={session} corps={corps} notify={notify}/> : view === 'integrations' && session.user.is_admin ? <Integrations session={session} notify={notify}/> : view === 'sources' && session.user.is_admin ? <Sources corp={null} overview={null} openSource={() => setSourceOpen(true)}/> : <section className="panel"><Empty title={corpsError ? 'Список корпораций недоступен' : 'Корпорация не подключена'} description={corpsError ? 'Проверьте соединение или права и повторите попытку.' : session.user.is_admin ? 'Привяжите персонажа, затем авторизуйте его как корпоративный источник ESI.' : 'Обратитесь к администратору за доступом к корпоративным разделам.'} action={!corpsError && session.user.is_admin && <button className="button button-primary" onClick={() => setSourceOpen(true)}><Plus size={15}/> Подключить источник</button>}/></section>}
+          {view === 'characters' ? <Characters session={session} refreshSession={refreshSession} notify={notify} startAuth={startAuth} openSource={() => setSourceOpen(true)} openPilot={openPilot} busy={busy}/> : view === 'admin' && session.user.is_admin ? <Admin session={session} corps={corps} notify={notify}/> : view === 'integrations' && session.user.is_admin ? <Integrations session={session} notify={notify}/> : view === 'sources' && session.user.is_admin ? <Sources corp={null} overview={null} openSource={() => setSourceOpen(true)}/> : <section className="panel"><Empty title={corpsError ? 'Список корпораций недоступен' : 'Корпорация не подключена'} description={corpsError ? 'Проверьте соединение или права и повторите попытку.' : session.user.is_admin ? 'Привяжите персонажа, затем авторизуйте его как корпоративный источник ESI.' : 'Обратитесь к администратору за доступом к корпоративным разделам.'} action={!corpsError && session.user.is_admin && <button className="button button-primary" onClick={() => setSourceOpen(true)}><Plus size={15}/> Подключить источник</button>}/></section>}
         </>}
       </div>
     </main>
-    {sourceOpen && <SourceModal startAuth={startAuth} onClose={() => setSourceOpen(false)}/>}
+    {sourceOpen && session.user.is_admin && <SourceModal session={session} startAuth={startAuth} onClose={() => setSourceOpen(false)}/>}
   </div>
   return <>{body}{toast && <div className={`toast toast-${toast.kind}`} role="status">{toast.kind === 'error' ? <AlertCircle size={17}/> : <Check size={17}/>}<span>{toast.message}</span><button onClick={() => setToast(null)} aria-label="Закрыть уведомление"><X size={15}/></button></div>}</>
 }
