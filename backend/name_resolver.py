@@ -113,12 +113,27 @@ def discover_ids(value) -> list[int]:
     return list(dict.fromkeys(identifier for _field, identifier in discover_fields(value)))
 
 
+def name_cache_crypto(token_key: str) -> tuple[Fernet, bytes]:
+    """Use the same validated Fernet key material regardless of Base64 padding.
+
+    Recent cryptography versions accept valid Fernet keys without trailing '='
+    and with ASCII whitespace, while Python's decoder requires padding. Keep
+    existing padded-key HMACs identical and never alter the configured key.
+    """
+    encoded = token_key.encode()
+    cipher = Fernet(encoded)  # Validate first; do not broaden accepted keys.
+    compact = b''.join(encoded.split())
+    material = base64.urlsafe_b64decode(compact + b'=' * (-len(compact) % 4))
+    if len(material) != 32:
+        raise ValueError('Invalid Fernet key material')
+    return cipher, material
+
+
 class NameResolver:
     def __init__(self, db: Database, settings: Settings):
         self.db = db
         self.settings = settings
-        self._cipher = Fernet(settings.token_key.encode())
-        self._hash_key = base64.urlsafe_b64decode(settings.token_key.encode())
+        self._cipher, self._hash_key = name_cache_crypto(settings.token_key)
         self._lock = threading.Lock()
         self._queue: OrderedDict[int, None] = OrderedDict()
         # Each split stays separate from the rest of the queue, so an invalid

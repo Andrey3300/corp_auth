@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from . import corporate_contracts, corporate_sync, pilots, pilot_details, pilot_sync, public_pilots, sso, sync
 from .build import frontend_build_error
 from .config import ROOT, Settings
-from .constants import APP_BUILD, CORPORATE_PERMISSIONS, MODULE_PERMISSIONS, MODULE_SCOPES, PERMISSIONS
+from .constants import APP_BUILD, APP_REVISION, CORPORATE_PERMISSIONS, MODULE_PERMISSIONS, MODULE_SCOPES, PERMISSIONS
 from .corporate_catalog import EXTENDED_CATEGORIES, EXTENDED_MODULES, EXTENDED_SCOPES, disclosure as corporate_disclosure
 from .db import Database, audit, dump
 from .pilot_catalog import PILOT_DETAILS, PILOT_SCOPES, disclosure
@@ -74,7 +74,7 @@ def session_payload(request: Request, principal: Principal | None) -> dict:
     corporate_scopes = set(MODULE_SCOPES.values())
     if settings.corporate_extended_enabled:
         corporate_scopes.update(EXTENDED_SCOPES)
-    result = {'mode': settings.mode, 'build': APP_BUILD, 'sso_configured': settings.sso_configured,
+    result = {'mode': settings.mode, 'build': APP_BUILD, 'revision': APP_REVISION, 'sso_configured': settings.sso_configured,
               'pilot_data_enabled': settings.pilot_data_enabled,
               'corporate_extended_enabled': settings.corporate_extended_enabled,
               'pilot_disclosure': disclosure() if settings.pilot_data_enabled else [],
@@ -114,8 +114,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     settings.validate()
     db = Database(settings.database_path)
-    db.initialize()
+    # Validate name-cache crypto before changing an existing database. The
+    # resolver constructor has no database or network side effects.
     names = NameResolver(db, settings)
+    db.initialize()
     detail_refreshes = pilot_details.DetailRefreshQueue(db, settings)
     with db.connection() as conn:
         # Keep the legacy marker to reject incompatible databases on later starts.
@@ -266,7 +268,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get('/api/health')
     def health():
-        return {'ok': True, 'mode': settings.mode, 'build': APP_BUILD}
+        return {'ok': True, 'mode': settings.mode, 'build': APP_BUILD, 'revision': APP_REVISION}
 
     @app.get('/api/session')
     def get_session(request: Request):

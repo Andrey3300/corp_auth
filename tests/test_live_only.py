@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,7 @@ from fastapi.testclient import TestClient
 
 from backend import main
 from backend.config import Settings
-from backend.constants import APP_BUILD
+from backend.constants import APP_BUILD, APP_REVISION
 from tests.conftest import make_settings
 
 
@@ -105,6 +106,47 @@ def test_existing_live_database_and_snapshot_survive_restart(tmp_path):
         assert conn.execute('SELECT COUNT(*) n FROM users').fetchone()['n'] == 1
 
 
+def test_unpadded_fernet_key_starts_with_existing_encrypted_data(tmp_path):
+    from cryptography.fernet import Fernet
+
+    settings = make_settings(tmp_path / 'saved.sqlite3')
+    original = main.create_app(settings)
+    cipher = Fernet(settings.token_key.encode())
+    encrypted = cipher.encrypt(b'synthetic private snapshot').decode()
+    with original.state.db.connection() as conn:
+        conn.execute("INSERT INTO users(id,created_at) VALUES('u',1)")
+        conn.execute("INSERT INTO characters(id,user_id,name,created_at) VALUES(7,'u','Test pilot',1)")
+        conn.execute("INSERT INTO pilot_authorizations(character_id,refresh_token_encrypted,scopes,state,updated_at) VALUES(7,?,'[]','ready',1)", (encrypted,))
+        conn.execute("INSERT INTO pilot_snapshots(character_id,module,status,data_encrypted,complete) VALUES(7,'assets','ok',?,1)", (encrypted,))
+    unpadded = replace(settings, token_key=settings.token_key.rstrip('='))
+    restarted = main.create_app(unpadded)
+    with restarted.state.db.connection() as conn:
+        row = conn.execute('SELECT data_encrypted FROM pilot_snapshots WHERE character_id=7').fetchone()
+        assert row['data_encrypted'] == encrypted
+        assert Fernet(unpadded.token_key.encode()).decrypt(row['data_encrypted'].encode()) == b'synthetic private snapshot'
+        assert conn.execute('SELECT refresh_token_encrypted FROM pilot_authorizations WHERE character_id=7').fetchone()[0] == encrypted
+        assert not conn.execute('PRAGMA foreign_key_check').fetchall()
+
+
+def test_name_cache_setup_failure_does_not_migrate_existing_database(tmp_path, monkeypatch):
+    path = tmp_path / 'saved.sqlite3'
+    with sqlite3.connect(path) as conn:
+        conn.execute('CREATE TABLE app_metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        conn.execute("INSERT INTO app_metadata VALUES('mode','live')")
+        conn.execute('CREATE TABLE important(value TEXT NOT NULL)')
+        conn.execute("INSERT INTO important VALUES('preserve me')")
+    before = path.read_bytes()
+
+    def fail_resolver(*_args):
+        raise ValueError('synthetic name setup failure')
+
+    monkeypatch.setattr(main, 'NameResolver', fail_resolver)
+    with pytest.raises(ValueError, match='synthetic name setup failure'):
+        main.create_app(make_settings(path))
+    assert path.read_bytes() == before
+    assert not path.with_name(path.name + '-wal').exists()
+
+
 def test_old_or_missing_frontend_is_not_served(tmp_path, monkeypatch):
     monkeypatch.setattr(main, 'ROOT', tmp_path)
     app = main.create_app(make_settings(tmp_path / 'db.sqlite3'))
@@ -119,7 +161,10 @@ def test_old_or_missing_frontend_is_not_served(tmp_path, monkeypatch):
         (dist / 'index.html').write_text(f'<meta name="korpus-build" content="{APP_BUILD}" />')
         assert client.get('/').status_code == 200
         assert client.get('/assets/old.js').status_code == 200
-        assert client.get('/api/health').json()['build'] == APP_BUILD
+        health = client.get('/api/health').json()
+        assert health['build'] == APP_BUILD
+        assert health['revision'] == APP_REVISION
+        assert client.get('/api/session').json()['revision'] == APP_REVISION
 
 
 def test_backend_and_frontend_build_markers_match():

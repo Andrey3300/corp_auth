@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import time
 from dataclasses import replace
 
@@ -28,6 +31,27 @@ def test_discovery_is_bounded_and_does_not_query_private_or_arbitrary_ids():
     assert set(discover_ids(data)) == {34, 60003760, 3300, 587, 777}
     assert not discover_ids({'type_id': True, 'skill_id': -1, 'ship_type_id': 2**63})
     assert len(discover_ids([{'type_id': i} for i in range(1, 6000)])) <= 2000
+
+
+def test_equivalent_fernet_key_formats_preserve_name_cache(tmp_path):
+    """Fernet 51 accepts both padded and unpadded keys, with ASCII whitespace."""
+    db, settings, resolver = setup_resolver(tmp_path)
+    padded = settings.token_key
+    assert padded.endswith('=')
+    # A row written by the previous padded-key implementation stays readable.
+    legacy_hash = hmac.new(base64.urlsafe_b64decode(padded.encode()), b'korpus:public-name:v1:34', hashlib.sha256).hexdigest()
+    assert resolver._id_hash(34) == legacy_hash
+    payload = [{'type_id': 34}]
+    with db.connection() as conn:
+        conn.execute('INSERT INTO eve_public_names(id_hash,data_encrypted,expires_at) VALUES(?,?,?)',
+                     (legacy_hash, resolver._encrypt('inventory_type', 'Saved name'), int(time.time()) + 3600))
+    for formatted in (padded, padded.rstrip('='), ' \t' + padded + '\r\n',
+                      padded[:7] + ' \t' + padded[7:].rstrip('=') + '\n'):
+        other_settings = replace(settings, token_key=formatted)
+        other_settings.validate()
+        other = NameResolver(db, other_settings)
+        assert other._id_hash(34) == resolver._id_hash(34)
+        assert other.for_payload(payload) == ({'type_id:34': 'Saved name'}, False)
 
 
 def test_cached_names_are_resolved_in_background_and_survive_restart(tmp_path, monkeypatch):
