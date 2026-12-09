@@ -57,16 +57,16 @@ await page.route('**/api/**', async route => {
     if (url.pathname.endsWith('/details/location_structure/12345')) return await (denyStructure
       ? reply(route, { detail: 'ESI отказал в доступе' }, 403)
       : reply(route, { items: { name: 'Доступная структура' }, status: 'ok', version_count: 0 }))
-    if (url.pathname.endsWith('/details/contract_items/238101989')) return await reply(route, {
+    if (url.pathname.endsWith('/details/contract_items/55501')) return await reply(route, {
       items: [{ type_id: 34, quantity: 5, is_included: true }], names: { 'type_id:34': 'Tritanium' }, status: 'ok', version_count: 0,
     })
     if (url.pathname.includes('/data/')) {
       const key = url.pathname.split('/').at(-1), offset = Number(url.searchParams.get('offset') || 0), limit = Number(url.searchParams.get('limit') || 50)
       let data, names = {}, filter
-      if (key === 'wallet') data = 2979000.5
+      if (key === 'wallet') data = 1234567.5
       if (key === 'transactions') {
-        data = [{ type_id: 31165, client_id: 2117095337, transaction_id: 6913465353, quantity: 1, unit_price: 2979000.125 }]
-        names = { 'type_id:31165': 'Small Hyperspatial Velocity Optimizer II', 'client_id:2117095337': 'Octavia Lennon' }
+        data = [{ type_id: 41001, client_id: 424242, transaction_id: 9876543211, quantity: 1, unit_price: 1234567.125 }]
+        names = { 'type_id:41001': 'Synthetic Module', 'client_id:424242': 'Example Trader' }
       }
       if (key === 'blueprints') {
         data = [
@@ -77,22 +77,22 @@ await page.route('**/api/**', async route => {
         names = { 'type_id:100': 'Original Blueprint', 'type_id:101': 'Copy Blueprint', 'type_id:102': 'Stack Blueprint' }
       }
       if (key === 'skinr_components') data = { licenses: [
-        { component_id: 140, type: 'nanocoating', runs: { unlimited: true } },
+        { component_id: 53, type: 'nanocoating', runs: { unlimited: true } },
         { component_id: 105, type: 'nanocoating', runs: { remaining: 3 } },
         { component_id: 987654321, type: 'pattern', runs: {} },
       ] }
       if (key === 'standings') data = [
-        { from_type: 'faction', from_id: 500002, standing: -1.183586514 },
+        { from_type: 'faction', from_id: 500001, standing: -1.23456789 },
         { from_type: 'npc_corp', from_id: 1000061, standing: 0 },
         { from_type: 'agent', from_id: 3009841, standing: 2.5 },
         { from_type: 'agent', from_id: 987654321, standing: -0.2 },
       ]
       if (key === 'contracts') {
         data = [
-          { contract_id: 238101989, issuer_id: 111, assignee_id: 222, type: 'item_exchange', price: 2979000, date_issued: '2026-11-12T08:24:51Z' },
-          { contract_id: 238101988, issuer_id: 111, assignee_id: 0, acceptor_id: 222, type: 'item_exchange' },
+          { contract_id: 55501, issuer_id: 111, assignee_id: 222, type: 'item_exchange', price: 1234567, date_issued: '2025-01-03T09:15:00Z' },
+          { contract_id: 55502, issuer_id: 111, assignee_id: 0, acceptor_id: 222, type: 'item_exchange' },
         ]
-        names = { 'issuer_id:111': 'Francisk Palmen', 'assignee_id:222': 'Sara Con0r', 'acceptor_id:222': 'Sara Con0r' }
+        names = { 'issuer_id:111': 'Example Issuer', 'assignee_id:222': 'Example Recipient', 'acceptor_id:222': 'Example Recipient' }
       }
       if (key === 'journal') {
         filter = url.searchParams.get('journal_filter') || 'all'
@@ -144,7 +144,7 @@ await page.route('**/api/**', async route => {
           }
         }
       }
-      if (key === 'ship') { data = { ship_type_id: 627, ship_item_id: 123456, ship_name: String.raw`u'\u30e0 [28] SC'` }; names = { 'ship_type_id:627': 'Thorax' } }
+      if (key === 'ship') { data = { ship_type_id: 627, ship_item_id: 123456, ship_name: String.raw`u'\u03A9 Sample Ship'` }; names = { 'ship_type_id:627': 'Thorax' } }
       if (key === 'titles') data = [
         { title_id: 1, name: '<color=0xffffffff><b>Main</color>' },
         { title_id: 2, name: '<script>window.__xss=1</script><b>Title</b>' },
@@ -189,14 +189,14 @@ try {
   assert.match(await rows.nth(1).innerText(), /Middle Corporation[\s\S]*Выход:.*по следующей записи/)
   assert.match(await rows.nth(2).innerText(), /Old Corporation[\s\S]*Вступление:[\s\S]*Выход:/)
 
-  await waitText('.pilot-balance', '2.979.000,5 ISK')
+  await waitText('.pilot-balance', '1.234.567,5 ISK')
   await tab('Рыночные сделки').click()
-  await waitText('.pilot-records', 'Small Hyperspatial Velocity Optimizer II')
+  await waitText('.pilot-records', 'Synthetic Module')
   const transaction = page.locator('.pilot-content .pilot-record').first()
   await transaction.locator('summary').first().click()
-  assert.match(await transaction.innerText(), /Цена за единицу[\s\S]*2\.979\.000,125/)
-  assert.match(await transaction.innerText(), /6913465353/)
-  assert.doesNotMatch(await transaction.innerText(), /6\.913\.465\.353/)
+  assert.match(await transaction.innerText(), /Цена за единицу[\s\S]*1\.234\.567,125/)
+  assert.match(await transaction.innerText(), /9876543211/)
+  assert.doesNotMatch(await transaction.innerText(), /9\.876\.543\.211/)
 
   await category('Личные активы').click()
   await waitText('.pilot-records', 'Original Blueprint')
@@ -208,29 +208,29 @@ try {
   assert.doesNotMatch(await blueprints.nth(1).innerText(), /-2 шт|Количество\s+-2/)
   assert.match(await blueprints.nth(1).innerText(), /1 копия \(код ESI: -2\)/)
   await tab('Компоненты SKINR').click()
-  await waitText('.pilot-records', 'Flaylock Steel')
+  await waitText('.pilot-records', 'Plasmic Hepatizon')
   const components = page.locator('.pilot-content .pilot-record')
   assert.match(await components.nth(0).innerText(), /Нанопокрытие · Циклы: не ограничены/)
   assert.match(await components.nth(1).innerText(), /Циклы: 3/)
   assert.match(await components.nth(2).innerText(), /Неизвестный компонент SKINR #987654321[\s\S]*Циклы: не указаны/)
   await components.nth(0).locator('summary').first().click()
-  assert.match(await components.nth(0).innerText(), /Flaylock Steel[\s\S]*#140/)
+  assert.match(await components.nth(0).innerText(), /Plasmic Hepatizon[\s\S]*#53/)
 
   await category('Контакты и отношения').click()
-  await waitText('.pilot-records', 'Minmatar Republic')
+  await waitText('.pilot-records', 'Caldari State')
   const standings = page.locator('.pilot-content .pilot-record')
-  assert.match(await standings.nth(0).innerText(), /Фракция · Отношение в снимке: -1\.183586514/)
+  assert.match(await standings.nth(0).innerText(), /Фракция · Отношение в снимке: -1\.23456789/)
   assert.match(await standings.nth(1).innerText(), /Freedom Extension[\s\S]*Корпорация NPC · Отношение в снимке: 0/)
   assert.match(await standings.nth(2).innerText(), /Pausent Ansin[\s\S]*Агент · Отношение в снимке: 2\.5/)
   assert.match(await standings.nth(3).innerText(), /Агент #987654321/)
   assert.match(await page.locator('.pilot-content .pilot-note').innerText(), /не история изменений/)
   await standings.nth(0).locator('summary').first().click()
-  assert.match(await standings.nth(0).innerText(), /Источник отношения[\s\S]*Minmatar Republic[\s\S]*#500002/)
+  assert.match(await standings.nth(0).innerText(), /Источник отношения[\s\S]*Caldari State[\s\S]*#500001/)
 
   await category('Активность').click()
-  await waitText('.pilot-records', 'Francisk Palmen - Sara Con0r')
+  await waitText('.pilot-records', 'Example Issuer - Example Recipient')
   const contracts = page.locator('.pilot-content .pilot-record')
-  assert.match(await contracts.nth(1).innerText(), /Francisk Palmen - Получатель: не указан/)
+  assert.match(await contracts.nth(1).innerText(), /Example Issuer - Получатель: не указан/)
   const contract = contracts.first()
   await contract.locator('summary').first().click()
   const order = await contract.locator('.pilot-record-content').evaluate(element => [...element.children].map(child => child.className))
@@ -238,8 +238,8 @@ try {
   assert.match(order[1], /pilot-fields/)
   await contract.getByRole('button', { name: 'Предметы контракта' }).click()
   await waitText('.pilot-detail', 'Tritanium')
-  assert.match(await contract.innerText(), /Цена[\s\S]*2\.979\.000/)
-  assert.equal(requests.filter(url => url.includes('/details/contract_items/238101989')).length, 1)
+  assert.match(await contract.innerText(), /Цена[\s\S]*1\.234\.567/)
+  assert.equal(requests.filter(url => url.includes('/details/contract_items/55501')).length, 1)
 
   await category('Карьера').click()
   await waitText('.pilot-records', 'Main')
@@ -261,10 +261,10 @@ try {
   await page.getByRole('button', { name: 'Узнать название структуры' }).click()
   await waitText('.pilot-detail', 'Доступная структура')
   await tab('Текущий корабль').click()
-  await waitText('.pilot-object', 'ム [28] SC')
+  await waitText('.pilot-object', 'Ω Sample Ship')
   assert.match(await page.locator('.pilot-object').innerText(), /Thorax/)
   await page.locator('.pilot-raw summary').click()
-  assert.match(await page.locator('.pilot-raw').innerText(), /\\u30e0/)
+  assert.match(await page.locator('.pilot-raw').innerText(), /\\u03A9/)
   // A structure-name denial is not itself a denial of the parent location.
   denyStructure = true
   await tab('Местоположение').click()
@@ -377,7 +377,7 @@ try {
   await Promise.race([skillsStartedPromise, new Promise((_, reject) => setTimeout(() => reject(new Error('No pending skill read')), 5000))])
   await category('Личные финансы').click()
   slowSkills = null; skillsMode = 'denied'; releaseSkills()
-  await waitText('.pilot-balance', '2.979.000,5 ISK')
+  await waitText('.pilot-balance', '1.234.567,5 ISK')
   await category('Навыки и клоны').click()
   await tab('Очередь навыков').click()
   await waitText('.skill-queue .skill-source', 'Изученные уровни неизвестны')
@@ -424,7 +424,7 @@ try {
     await checkWidth('queue')
     await category('Местоположение').click()
     await tab('Текущий корабль').click()
-    await waitText('.pilot-object', 'ム [28] SC')
+    await waitText('.pilot-object', 'Ω Sample Ship')
     await checkWidth('ship')
     await category('Личные финансы').click()
     await tab('Журнал кошелька').click()
@@ -435,13 +435,13 @@ try {
     await waitText('.pilot-records', 'Original Blueprint')
     await checkWidth('blueprints')
     await tab('Компоненты SKINR').click()
-    await waitText('.pilot-records', 'Flaylock Steel')
+    await waitText('.pilot-records', 'Plasmic Hepatizon')
     await checkWidth('SKINR')
     await category('Контакты и отношения').click()
-    await waitText('.pilot-records', 'Minmatar Republic')
+    await waitText('.pilot-records', 'Caldari State')
     await checkWidth('standings')
     await category('Активность').click()
-    await waitText('.pilot-records', 'Francisk Palmen - Sara Con0r')
+    await waitText('.pilot-records', 'Example Issuer - Example Recipient')
     await checkWidth('contracts')
     await category('Карьера').click()
     await tab('Корпоративные звания').click()

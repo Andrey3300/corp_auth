@@ -57,12 +57,12 @@ test('blueprint sentinels are not negative quantities and runs are not invented'
   assert.match(recordMeta({ quantity: -2, runs: 7 }, {}, 'blueprints'), /1 копия · Циклы: 7/)
   assert.doesNotMatch(recordMeta({ quantity: -2, runs: 7 }, {}, 'blueprints'), /-2 шт/)
   assert.equal(recordMeta({ quantity: -2 }), '-2 шт.') // not a blueprint in a different module
-  assert.equal(recordMeta({ amount: 2979000 }), '2.979.000 ISK')
+  assert.equal(recordMeta({ amount: 1234567 }), '1.234.567 ISK')
 })
 
 test('SKINR uses component IDs from its own SDE and only observed runs', () => {
-  assert.equal(skinrName(140), 'Flaylock Steel')
-  assert.equal(recordTitle({ component_id: 140, type: 'nanocoating' }, 0, { 'type_id:140': 'wrong type' }, false, 'skinr_components'), 'Flaylock Steel')
+  assert.equal(skinrName(53), 'Plasmic Hepatizon')
+  assert.equal(recordTitle({ component_id: 53, type: 'nanocoating' }, 0, { 'type_id:53': 'wrong type' }, false, 'skinr_components'), 'Plasmic Hepatizon')
   assert.equal(recordTitle({ component_id: 987654321 }, 0, {}, false, 'skinr_components'), 'Неизвестный компонент SKINR #987654321')
   assert.equal(recordTitle({ component_id: null }, 0, {}, false, 'skinr_components'), 'Неизвестный компонент SKINR')
   assert.equal(skinrType('nanocoating'), 'Нанопокрытие')
@@ -78,28 +78,28 @@ test('SKINR uses component IDs from its own SDE and only observed runs', () => {
 })
 
 test('standings use a type-matched offline NPC index, not a made-up change', () => {
-  const faction = { from_type: 'faction', from_id: 500002, standing: -1.183586514 }
+  const faction = { from_type: 'faction', from_id: 500001, standing: -1.23456789 }
   const corp = { from_type: 'npc_corp', from_id: 1000061, standing: 0 }
   const agent = { from_type: 'agent', from_id: 3009841, standing: 0.1 }
-  assert.equal(standingName(faction, STANDING_NAMES), 'Minmatar Republic')
+  assert.equal(standingName(faction, STANDING_NAMES), 'Caldari State')
   assert.equal(standingName(corp, STANDING_NAMES), 'Freedom Extension')
   assert.equal(standingName(agent, STANDING_NAMES), 'Pausent Ansin')
   assert.equal(standingName({ ...faction, from_type: 'agent' }, STANDING_NAMES), '')
   assert.equal(standingName({ ...agent, from_type: 'unknown' }, STANDING_NAMES), '')
   assert.equal(standingTitle({ from_type: 'agent', from_id: 999999999 }, STANDING_NAMES), 'Агент #999999999')
-  assert.equal(standingTitle({ from_type: 'unknown', from_id: 500002 }, STANDING_NAMES), 'Неизвестный тип #500002')
+  assert.equal(standingTitle({ from_type: 'unknown', from_id: 500001 }, STANDING_NAMES), 'Неизвестный тип #500001')
   assert.equal(standingType('npc_corp'), 'Корпорация NPC')
-  assert.equal(standingValue(-1.183586514), '-1.183586514')
+  assert.equal(standingValue(-1.23456789), '-1.23456789')
   assert.equal(standingValue(null), 'не указано')
-  assert.equal(recordMeta(faction, {}, 'standings'), 'Фракция · Отношение в снимке: -1.183586514')
+  assert.equal(recordMeta(faction, {}, 'standings'), 'Фракция · Отношение в снимке: -1.23456789')
 })
 
 test('personal contract heading uses issuer and assignee without inventing a recipient', () => {
   const item = { issuer_id: 111, assignee_id: 222, title: 'Real title' }
-  const names = { 'issuer_id:111': 'Francisk Palmen', 'assignee_id:222': 'Sara Con0r' }
-  assert.equal(recordTitle(item, 0, names, false, 'contracts'), 'Francisk Palmen - Sara Con0r')
+  const names = { 'issuer_id:111': 'Example Issuer', 'assignee_id:222': 'Example Recipient' }
+  assert.equal(recordTitle(item, 0, names, false, 'contracts'), 'Example Issuer - Example Recipient')
   assert.equal(recordTitle(item, 0, {}, false, 'contracts'), 'Издатель #111 - Получатель #222')
-  assert.equal(recordTitle({ issuer_id: 111, assignee_id: 0, acceptor_id: 222 }, 0, names, false, 'contracts'), 'Francisk Palmen - Получатель: не указан')
+  assert.equal(recordTitle({ issuer_id: 111, assignee_id: 0, acceptor_id: 222 }, 0, names, false, 'contracts'), 'Example Issuer - Получатель: не указан')
   assert.equal(recordTitle({ contract_id: 8 }, 0, {}, false, 'contracts'), 'Издатель: не указан - Получатель: не указан')
   assert.match(recordMeta(item, names, 'contracts'), /Real title/)
 })

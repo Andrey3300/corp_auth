@@ -11,9 +11,9 @@ test('only EVE title formatting is removed and arbitrary markup remains inert te
 })
 
 test('Python-like unicode ship literals are decoded conservatively, without evaluation', () => {
-  const source = String.raw`u'\u30e0 [28] SC'`
-  assert.deepEqual(shipNamePresentation(source), { text: 'ム [28] SC', decoded: true })
-  assert.equal(source, String.raw`u'\u30e0 [28] SC'`)
+  const source = String.raw`u'\u03A9 Sample Ship'`
+  assert.deepEqual(shipNamePresentation(source), { text: 'Ω Sample Ship', decoded: true })
+  assert.equal(source, String.raw`u'\u03A9 Sample Ship'`)
   assert.equal(shipNamePresentation(String.raw`u"\U0001f680\'s ship"`).text, "🚀's ship")
   assert.equal(shipNamePresentation(String.raw`u'\x41 BC'`).text, 'A BC')
   for (const value of [String.raw`u'ordinary name'`, String.raw`u'\\u30e0'`, String.raw`u'\u30zz'`,

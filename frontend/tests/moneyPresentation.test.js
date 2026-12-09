@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import { formatMoney, isMoneyField } from '../src/moneyPresentation.js'
 
 test('money groups thousands with dots and keeps nonzero fractional ISK', () => {
-  assert.equal(formatMoney(2979000), '2.979.000')
-  assert.equal(formatMoney(2979000.5), '2.979.000,5')
+  assert.equal(formatMoney(1234567), '1.234.567')
+  assert.equal(formatMoney(1234567.5), '1.234.567,5')
   assert.equal(formatMoney(-1234567.89), '-1.234.567,89')
   assert.equal(formatMoney(0), '0')
   assert.equal(formatMoney('9007199254740993'), '9.007.199.254.740.993')

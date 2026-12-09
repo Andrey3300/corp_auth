@@ -364,7 +364,7 @@ def test_unhashable_esi_category_is_a_throttled_invalid_response(tmp_path, monke
 
 
 def test_skinr_component_and_standing_ids_are_not_sent_as_inventory_types_or_private_data():
-    payload = {'licenses': [{'component_id': 140, 'type': 'nanocoating', 'runs': {'unlimited': True}}],
+    payload = {'licenses': [{'component_id': 53, 'type': 'nanocoating', 'runs': {'unlimited': True}}],
                'standings': [{'from_id': 3009841, 'from_type': 'agent', 'standing': 0.1},
-                             {'from_id': 500002, 'from_type': 'faction', 'standing': -1.2}]}
+                             {'from_id': 500001, 'from_type': 'faction', 'standing': -1.2}]}
     assert discover_ids(payload) == []
