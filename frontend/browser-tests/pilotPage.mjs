@@ -21,6 +21,7 @@ const mod = (key, label, details = []) => ({ key, label, status: 'ok', last_succ
 const categories = [
   { id: 'pilot_finance', label: 'Личные финансы', modules: [mod('wallet', 'Баланс'), mod('journal', 'Журнал кошелька'), mod('transactions', 'Рыночные сделки')] },
   { id: 'pilot_assets', label: 'Личные активы', modules: [mod('blueprints', 'Чертежи'), mod('skinr_components', 'Компоненты SKINR')] },
+  { id: 'pilot_mail', label: 'Личная почта', modules: [mod('mail', 'Почта')] },
   { id: 'pilot_contacts', label: 'Контакты и отношения', modules: [mod('standings', 'Отношения')] },
   { id: 'pilot_skills', label: 'Навыки и клоны', modules: [mod('skills', 'Навыки'), mod('skillqueue', 'Очередь навыков')] },
   { id: 'pilot_activity', label: 'Активность', modules: [mod('contracts', 'Личные контракты', [
@@ -40,14 +41,14 @@ const history = [
   { record_id: 3, corporation_id: 300, corporation_name: 'Latest Corporation', start_date: '2022-01-01T00:00:00Z' },
   { record_id: 2, corporation_id: 200, corporation_name: 'Middle Corporation', start_date: '2021-01-01T00:00:00Z' },
 ]
-const responseHeaders = { 'content-type': 'application/json; charset=utf-8', 'x-korpus-build': 'korpus-pilot-7' }
+const responseHeaders = { 'content-type': 'application/json; charset=utf-8', 'x-korpus-build': 'korpus-pilot-8' }
 const reply = (route, body, status = 200) => route.fulfill({ status, headers: responseHeaders, body: JSON.stringify(body) })
 await page.route('**/api/**', async route => {
   const request = route.request()
   const url = new URL(request.url())
   requests.push(url.pathname + url.search)
   try {
-    if (url.pathname === '/api/session') return await reply(route, { mode: 'live', build: 'korpus-pilot-7', authenticated: true,
+    if (url.pathname === '/api/session') return await reply(route, { mode: 'live', build: 'korpus-pilot-8', authenticated: true,
       csrf: 'test-csrf', user: { id: 'synthetic', name: 'Test Pilot', is_admin: false, needs_mfa: false }, characters: [] })
     if (url.pathname === '/api/corporations') return await reply(route, [])
     if (url.pathname.endsWith('/portrait')) return await route.fulfill({ status: 404 })
@@ -64,6 +65,7 @@ await page.route('**/api/**', async route => {
       const key = url.pathname.split('/').at(-1), offset = Number(url.searchParams.get('offset') || 0), limit = Number(url.searchParams.get('limit') || 50)
       let data, names = {}, filter
       if (key === 'wallet') data = 1234567.5
+      if (key === 'mail') data = []
       if (key === 'transactions') {
         data = [{ type_id: 41001, client_id: 424242, transaction_id: 9876543211, quantity: 1, unit_price: 1234567.125 }]
         names = { 'type_id:41001': 'Synthetic Module', 'client_id:424242': 'Example Trader' }
@@ -181,6 +183,13 @@ const resumeScreen = () => page.evaluate(() => {
 try {
   await page.goto(`${base}/#pilot/80000001`)
   await page.getByRole('heading', { name: 'Тестовый пилот' }).waitFor()
+  await waitText('.pilot-balance', '1.234.567,5 ISK')
+  await category('Личные активы').click()
+  await waitText('.pilot-records', 'Original Blueprint')
+  await category('Личная почта').click()
+  await page.getByText('Писем в выборке нет').waitFor()
+  await category('Личные финансы').click()
+  await waitText('.pilot-balance', '1.234.567,5 ISK')
   await page.getByRole('button', { name: 'История корпораций' }).click()
   const rows = page.locator('.pilot-timeline .pilot-record')
   await rows.first().waitFor()

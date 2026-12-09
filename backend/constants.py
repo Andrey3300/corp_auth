@@ -1,7 +1,7 @@
 # APP_BUILD is the frontend/backend compatibility marker. A backend-only patch
 # uses APP_REVISION without forcing a rebuild of the unchanged frontend.
-APP_BUILD = 'korpus-pilot-7'
-APP_REVISION = 'korpus-pilot-7'
+APP_BUILD = 'korpus-pilot-8'
+APP_REVISION = 'korpus-pilot-8'
 
 from .pilot_catalog import PILOT_PERMISSIONS
 from .corporate_catalog import EXTENDED_PERMISSIONS

@@ -1,5 +1,5 @@
 // Kept in sync with backend/constants.py. Never display data from an old server.
-export const EXPECTED_BUILD = 'korpus-pilot-7'
+export const EXPECTED_BUILD = 'korpus-pilot-8'
 export const SERVER_MISMATCH = 'Подключён старый или несовместимый сервер КОРПУСА. Остановите старый экземпляр и запустите обновлённую версию.'
 
 export function compatibleApiResponse(response) {

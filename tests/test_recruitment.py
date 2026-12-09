@@ -94,6 +94,45 @@ def test_outside_applicant_access_is_limited_to_admin_and_granted_categories(pil
         assert reader.get(f'/api/pilots/{PILOT}').status_code == 404
 
 
+def test_default_director_requires_explicit_personal_permissions(pilot_app):
+    """Reproduce a directory with only the director until a role is changed.
+
+    This is a synthetic scenario, not a diagnosis of any installed database.
+    A roster identity alone does not grant private access or directory visibility.
+    """
+    db = pilot_app.state.db
+    with db.connection() as conn:
+        conn.execute('UPDATE characters SET corporation_id=?,corporation_name=? WHERE id=?', (OUTSIDE_CORP, 'External', PILOT))
+        conn.execute('UPDATE pilot_authorizations SET sharing_policy=? WHERE character_id=?', (CURRENT_SHARING_POLICY, PILOT))
+        auth_before = tuple(conn.execute('SELECT refresh_token_encrypted,scopes,state,sharing_policy FROM pilot_authorizations WHERE character_id=?', (PILOT,)).fetchone())
+    with TestClient(pilot_app, base_url='https://example.test') as reader, TestClient(pilot_app, base_url='https://example.test') as admin:
+        switch_session(reader, pilot_app, 'reader')
+        switch_session(admin, pilot_app, 'admin')
+        _mfa(admin, pilot_app)
+        role = next(role for role in admin.get('/api/admin/roles').json() if role['id'] == 'director')
+        assert set(role['permissions']) == {'members', 'contracts', 'structures', 'finance'}
+        assigned = admin.post('/api/admin/assignments', json={'user_id': 'reader', 'role_id': 'director', 'corporation_id': None}, headers=csrf(admin))
+        assert assigned.status_code == 200
+        assert {item['id'] for item in reader.get('/api/pilots').json()['items']} == {80000002}
+        assert reader.get(f'/api/pilots/{PILOT}').json()['categories'] == []
+        assert reader.get(f'/api/pilots/{PILOT}/data/wallet').status_code == 404
+        assert next(role for role in admin.get('/api/admin/roles').json() if role['id'] == 'director')['permissions'] == role['permissions']
+        # An explicit role edit affects the already assigned user, without
+        # modifying the pilot's grant or providing unrelated categories.
+        result = admin.put('/api/admin/roles/director', json={'name': 'Director', 'permissions': role['permissions'] + ['pilot_finance']}, headers=csrf(admin))
+        assert result.status_code == 200
+        assert {80000002, PILOT}.issubset({item['id'] for item in reader.get('/api/pilots').json()['items']})
+        assert {category['id'] for category in reader.get(f'/api/pilots/{PILOT}').json()['categories']} == {'pilot_finance'}
+        assert reader.get(f'/api/pilots/{PILOT}/data/wallet').json()['items'] == 1234.5
+        assert reader.get(f'/api/pilots/{PILOT}/data/mail').status_code == 404
+        with db.connection() as conn:
+            assert tuple(conn.execute('SELECT refresh_token_encrypted,scopes,state,sharing_policy FROM pilot_authorizations WHERE character_id=?', (PILOT,)).fetchone()) == auth_before
+        # Permission changes are checked immediately, also for direct URLs.
+        assert admin.put('/api/admin/roles/director', json={'name': 'Director', 'permissions': role['permissions']}, headers=csrf(admin)).status_code == 200
+        assert PILOT not in {item['id'] for item in reader.get('/api/pilots').json()['items']}
+        assert reader.get(f'/api/pilots/{PILOT}/data/wallet').status_code == 404
+
+
 def test_group_consent_survives_affiliation_change_but_corp_role_does_not(pilot_app):
     db = pilot_app.state.db
     with db.connection() as conn:

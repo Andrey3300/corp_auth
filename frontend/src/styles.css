@@ -144,3 +144,21 @@ button,.button,.input,.select-field,.search-field,.date-filter{border-radius:8px
 @media(max-width:390px){.skill-entry summary{gap:6px;padding:10px 8px}.skill-squares{gap:2px}.skill-squares i{width:10px;height:10px}.skill-overview{gap:10px 15px}}
 .pilot-detail-actions.pilot-detail-actions-top{margin:0 0 12px;padding:0 0 10px;border-top:0;border-bottom:1px solid #dfe9e8}
 .pilot-more{margin:0 18px 16px}
+
+/* Personal data first; permission details remain reachable without a long scroll. */
+.pilot-summary + .pilot-data-layout{margin-top:16px}
+.pilot-notices-link{align-self:flex-start;padding:0;background:transparent;color:#176e69;font-size:13px;font-weight:600;line-height:1.4;text-align:left;text-decoration:underline;text-underline-offset:3px}
+.pilot-notices-link:hover{color:#0d554f}
+.pilot-support{scroll-margin-top:16px}
+.role-access-summary{display:flex;align-items:flex-start;gap:10px;margin:0 19px 14px;padding:13px 15px;background:#f1f8f5;border:1px solid #cde5d9;border-radius:8px;color:#45635b;font-size:13px;line-height:1.55;overflow-wrap:anywhere}
+.role-access-summary>svg{flex:none;margin-top:2px;color:#287254}
+.role-access-summary strong{color:#24443f;font-size:14px}
+.role-access-summary p{margin:5px 0}
+.role-access-empty{background:#fff9ef;border-color:#ecd9b5;color:#735c37}
+.role-access-empty>svg{color:#91692b}
+.role-access-summary+.list-heading{padding:14px 19px;border-top:1px solid #d7e2e5}
+.assignment{max-width:100%;align-items:flex-start}
+.assignment>span{min-width:0;overflow-wrap:anywhere}
+.assignment .assignment-permissions{color:#385f53;line-height:1.45}
+.assignment .assignment-permissions-empty{color:#865f27}
+.assignment-edit{align-self:flex-start;text-align:left}
