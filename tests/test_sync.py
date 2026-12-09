@@ -330,3 +330,36 @@ def test_rotated_refresh_survives_temporary_jwt_validation_failure(live_app, mon
         row = conn.execute('SELECT refresh_token_encrypted,state FROM sources WHERE character_id=101').fetchone()
         assert row['state'] == 'ready'
         assert Fernet(settings.token_key.encode()).decrypt(row['refresh_token_encrypted'].encode()).decode() == 'rotated-before-jwks-error'
+
+
+@pytest.mark.parametrize('module,payload', [
+    ('members', [1]),
+    ('wallets', [{'division': 1, 'balance': 5.0}]),
+    ('transactions', [{'transaction_id': 1}]),
+])
+def test_single_response_never_counts_unexpected_additional_pages_as_complete(live_app, monkeypatch, module, payload):
+    monkeypatch.setattr(sync, 'esi_get', lambda *_args, **_kwargs: (payload, {'x-pages': '2'}))
+    monkeypatch.setattr(sync, 'esi_names', lambda *_: pytest.fail('partial data must not trigger a names lookup'))
+    with pytest.raises(sso.ExternalError) as caught:
+        sync.collect(live_app.state.settings, 1001, module, 'token')
+    assert caught.value.cache_until >= int(time.time()) + sync.MODULE_TTL[module] - 2
+
+
+def test_nonpaginated_pos_detail_must_not_hide_additional_pages(live_app, monkeypatch):
+    def get(_settings, path, _token, _params=None):
+        if path.endswith('/starbases'):
+            return [{'starbase_id': 17, 'system_id': 42, 'type_id': 1}], {'X-Pages': '1'}
+        return {'fuels': []}, {'X-Pages': '2'}
+    monkeypatch.setattr(sync, 'esi_get', get)
+    monkeypatch.setattr(sync, 'esi_names', lambda *_: {})
+    with pytest.raises(sso.ExternalError, match='Неполные данные POS'):
+        sync.collect(live_app.state.settings, 1001, 'pos', 'token')
+
+
+def test_paginated_corporate_snapshots_reject_changed_last_modified(live_app, monkeypatch):
+    def changed(_settings, _path, _token, params):
+        page = params['page']
+        return [{'contract_id': page}], {'x-pages': '2', 'last-modified': f'cache-version-{page}'}
+    monkeypatch.setattr(sync, 'esi_get', changed)
+    with pytest.raises(sso.ExternalError, match='разным снимкам'):
+        sync.collect(live_app.state.settings, 1001, 'contracts', 'token')

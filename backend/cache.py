@@ -10,6 +10,25 @@ from typing import Mapping
 MAX_CACHE_SECONDS = 30 * 86400
 
 
+def single_page_response(headers: Mapping, data) -> bool:
+    """Refuse unexpected pages where the pinned endpoint has no page query.
+
+    A missing header is normal there. An explicitly advertised zero pages is
+    accepted only for an empty list; larger or malformed counts are not a
+    complete response. Headers may be plain dicts or case-insensitive maps.
+    """
+    value = next((v for k, v in headers.items() if str(k).lower() == 'x-pages'), None)
+    if value is None:
+        return True
+    if type(value) not in (str, int):
+        return False
+    try:
+        pages = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return pages == 1 or (pages == 0 and isinstance(data, list) and not data)
+
+
 def cache_deadline(headers: Mapping, now: float | None = None) -> int:
     """Latest observed expiry, capped against an unreasonable upstream value.
 

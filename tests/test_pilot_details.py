@@ -5,6 +5,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import pytest
 from fastapi.testclient import TestClient
 
 from backend import pilot_details, pilot_sync, sso
@@ -299,6 +300,11 @@ def test_detail_versions_are_encrypted_paginated_authorized_and_deleted(pilot_ap
             permit_next(pilot_app)
             response = owner.post(endpoint, headers=csrf(owner))
             assert response.status_code == 200
+            # A cached response returns immediately; simulate the independent
+            # worker for any due refresh and then read its published result.
+            if pilot_app.state.detail_refreshes.run_once():
+                response = owner.post(endpoint, headers=csrf(owner))
+                assert response.status_code == 200
             return response.json()
         assert refresh()['version_count'] == 0
         assert refresh()['version_count'] == 0  # unchanged results do not grow the archive
@@ -539,8 +545,200 @@ def test_catalog_documentation_scope_list_matches_oauth():
     text = (Path(__file__).resolve().parents[1] / 'PILOT_ESI_CATALOG.md').read_text(encoding='utf-8')
     listed = text.split('### Scopes для разрешения в EVE Developers', 1)[1].split('```text', 1)[1].split('```', 1)[0]
     assert set(listed.split()) == set(PILOT_SCOPES) | set(MODULE_SCOPES.values())
-    assert len(PILOT_MODULES) == 45 and len(PILOT_DETAILS) == 13
+    assert len(PILOT_MODULES) == 45 and len(PILOT_DETAILS) == 17
     assert len(PILOT_SCOPES) == 36
     assert 'esi-search.search_structures.v1' not in PILOT_SCOPES
     assert 'esi-planets.manage_planets.v1' not in PILOT_SCOPES
     assert PILOT_DETAILS['killmail'].ttl >= 30 * 86400
+
+
+def test_cached_detail_does_not_wait_for_busy_collector_and_refreshes_separately(pilot_app, monkeypatch):
+    saved(pilot_app, 'contracts', [{'contract_id': 11, 'type': 'courier'}])
+    db, settings = pilot_app.state.db, pilot_app.state.settings
+    with db.connection() as conn:
+        conn.execute("UPDATE pilot_details SET status='ok',last_success=?,next_allowed_at=0,data_encrypted=? WHERE character_id=? AND kind='contract_items' AND record_id='11'",
+                     (int(time.time()), pilot_sync.encrypt_json(settings, [{'record_id': 1, 'private': 'saved detail'}]), PILOT))
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    monkeypatch.setattr(sso, 'refresh_pilot', lambda *_: 'token')
+    monkeypatch.setattr(sso, 'esi_get', lambda *_: (calls.append('network') or [{'record_id': 1, 'private': 'new detail'}], {}))
+    def collector():
+        with sso.source_lock(PILOT):
+            entered.set()
+            assert release.wait(5)
+    with TestClient(pilot_app, base_url='https://example.test') as owner, ThreadPoolExecutor() as pool:
+        switch_session(owner, pilot_app, 'owner')
+        worker = pool.submit(collector)
+        assert entered.wait(5)
+        try:
+            read = pool.submit(owner.post, f'/api/pilots/{PILOT}/details/contract_items/11', headers=csrf(owner))
+            assert read.result(timeout=2).json()['items'][0]['private'] == 'saved detail'
+            assert not calls
+        finally:
+            release.set()
+            worker.result(timeout=5)
+        assert pilot_app.state.detail_refreshes.run_once()
+        assert calls == ['network']
+        assert owner.post(f'/api/pilots/{PILOT}/details/contract_items/11', headers=csrf(owner)).json()['items'][0]['private'] == 'new detail'
+
+
+def test_cached_mail_rechecks_role_after_decryption(pilot_app, monkeypatch):
+    assign(pilot_app, category='pilot_mail')
+    db, settings = pilot_app.state.db, pilot_app.state.settings
+    with db.connection() as conn:
+        conn.execute('INSERT INTO pilot_mail_bodies(character_id,mail_id,data_encrypted,last_success) VALUES(?,?,?,?)',
+                     (PILOT, 55, pilot_sync.encrypt_json(settings, {'body': 'private cached message'}), int(time.time())))
+    entered, release = threading.Event(), threading.Event()
+    original = pilot_sync.cached_mail_body
+    def slow_read(*args):
+        result = original(*args)
+        entered.set()
+        assert release.wait(5)
+        return result
+    monkeypatch.setattr(pilot_sync, 'cached_mail_body', slow_read)
+    with TestClient(pilot_app, base_url='https://example.test') as reader, ThreadPoolExecutor() as pool:
+        switch_session(reader, pilot_app, 'reader')
+        future = pool.submit(reader.post, f'/api/pilots/{PILOT}/mail/55', headers=csrf(reader))
+        assert entered.wait(5)
+        with db.connection() as conn:
+            conn.execute("DELETE FROM role_assignments WHERE user_id='reader' AND role_id='private-test' AND corporation_id=?", (CORP,))
+        release.set()
+        response = future.result(timeout=5)
+        assert response.status_code == 404 and 'private cached message' not in response.text
+
+
+def test_cached_detail_rechecks_role_after_decryption(pilot_app, monkeypatch):
+    assign(pilot_app, category='pilot_activity')
+    saved(pilot_app, 'contracts', [{'contract_id': 11, 'type': 'courier'}])
+    db, settings = pilot_app.state.db, pilot_app.state.settings
+    with db.connection() as conn:
+        conn.execute("UPDATE pilot_details SET status='ok',data_encrypted=? WHERE character_id=? AND kind='contract_items' AND record_id='11'",
+                     (pilot_sync.encrypt_json(settings, [{'record_id': 1, 'private': 'cached detail secret'}]), PILOT))
+    entered, release = threading.Event(), threading.Event()
+    original = pilot_details.cached_detail
+    def slow_read(*args):
+        result = original(*args)
+        entered.set()
+        assert release.wait(5)
+        return result
+    monkeypatch.setattr(pilot_details, 'cached_detail', slow_read)
+    with TestClient(pilot_app, base_url='https://example.test') as reader, ThreadPoolExecutor() as pool:
+        switch_session(reader, pilot_app, 'reader')
+        future = pool.submit(reader.post, f'/api/pilots/{PILOT}/details/contract_items/11', headers=csrf(reader))
+        assert entered.wait(5)
+        with db.connection() as conn:
+            conn.execute("DELETE FROM role_assignments WHERE user_id='reader' AND role_id='private-test' AND corporation_id=?", (CORP,))
+        release.set()
+        response = future.result(timeout=5)
+        assert response.status_code == 404 and 'cached detail secret' not in response.text
+
+
+def test_local_detail_revalidation_is_fast_and_enforces_forbidden_and_roles(pilot_app, monkeypatch):
+    assign(pilot_app, category='pilot_activity')
+    saved(pilot_app, 'contracts', [{'contract_id': 11, 'type': 'courier'}])
+    db, settings = pilot_app.state.db, pilot_app.state.settings
+    with db.connection() as conn:
+        conn.execute("UPDATE pilot_details SET status='ok',data_encrypted=? WHERE character_id=? AND kind='contract_items' AND record_id='11'",
+                     (pilot_sync.encrypt_json(settings, [{'private': 'local detail'}]), PILOT))
+    entered, release = threading.Event(), threading.Event()
+    def holder():
+        with sso.source_lock(PILOT):
+            entered.set()
+            assert release.wait(5)
+    monkeypatch.setattr(sso, 'esi_get', lambda *_: (_ for _ in ()).throw(AssertionError('local GET contacted ESI')))
+    with TestClient(pilot_app, base_url='https://example.test') as reader, ThreadPoolExecutor() as pool:
+        switch_session(reader, pilot_app, 'reader')
+        job = pool.submit(holder)
+        assert entered.wait(5)
+        try:
+            endpoint = f'/api/pilots/{PILOT}/details/contract_items/11/cached'
+            result = pool.submit(reader.get, endpoint).result(timeout=2)
+            assert result.status_code == 200 and result.json()['items'][0]['private'] == 'local detail'
+            assert reader.get(f'/api/pilots/{PILOT}/details/contract_items/999/cached').status_code == 404
+            with db.connection() as conn:
+                conn.execute("UPDATE pilot_details SET status='forbidden' WHERE character_id=? AND kind='contract_items'", (PILOT,))
+            hidden = reader.get(endpoint).json()
+            assert hidden['items'] is None and hidden['status'] == 'forbidden'
+            with db.connection() as conn:
+                conn.execute("DELETE FROM role_assignments WHERE user_id='reader' AND role_id='private-test'")
+            assert reader.get(endpoint).status_code == 404
+        finally:
+            release.set()
+            job.result(timeout=5)
+
+
+def test_deleting_personal_data_cancels_queued_detail_refresh(pilot_app, monkeypatch):
+    saved(pilot_app, 'contracts', [{'contract_id': 11, 'type': 'courier'}])
+    db, settings = pilot_app.state.db, pilot_app.state.settings
+    with db.connection() as conn:
+        conn.execute("UPDATE pilot_details SET status='ok',next_allowed_at=0,data_encrypted=? WHERE character_id=? AND kind='contract_items' AND record_id='11'",
+                     (pilot_sync.encrypt_json(settings, [{'record_id': 1}]), PILOT))
+    monkeypatch.setattr(sso, 'esi_get', lambda *_: (_ for _ in ()).throw(AssertionError('deleted record was refreshed')))
+    with TestClient(pilot_app, base_url='https://example.test') as owner:
+        switch_session(owner, pilot_app, 'owner')
+        endpoint = f'/api/pilots/{PILOT}/details/contract_items/11'
+        assert owner.post(endpoint, headers=csrf(owner)).json()['refresh_pending'] is True
+        assert owner.delete(f'/api/me/characters/{PILOT}/personal', headers=csrf(owner)).status_code == 200
+        assert not pilot_app.state.detail_refreshes.run_once()
+        assert owner.get(endpoint + '/cached').status_code == 403
+
+
+def test_known_forbidden_detail_is_local_even_when_collector_is_busy(pilot_app, monkeypatch):
+    saved(pilot_app, 'contracts', [{'contract_id': 11, 'type': 'courier'}])
+    db, settings = pilot_app.state.db, pilot_app.state.settings
+    with db.connection() as conn:
+        conn.execute("UPDATE pilot_details SET status='forbidden',last_success=?,next_allowed_at=?,data_encrypted=? "
+                     "WHERE character_id=? AND kind='contract_items' AND record_id='11'",
+                     (int(time.time()), int(time.time()) + 3600,
+                      pilot_sync.encrypt_json(settings, [{'private': 'forbidden detail secret'}]), PILOT))
+    entered, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(sso, 'refresh_pilot', lambda *_: pytest.fail('known forbidden detail must not call ESI'))
+    def collector():
+        with sso.source_lock(PILOT):
+            entered.set()
+            assert release.wait(5)
+    with TestClient(pilot_app, base_url='https://example.test') as owner, ThreadPoolExecutor() as pool:
+        switch_session(owner, pilot_app, 'owner')
+        worker = pool.submit(collector)
+        assert entered.wait(5)
+        try:
+            read = pool.submit(owner.post, f'/api/pilots/{PILOT}/details/contract_items/11', headers=csrf(owner))
+            response = read.result(timeout=2)
+            assert response.status_code == 200
+            assert response.json()['status'] == 'forbidden'
+            assert response.json()['items'] is None
+            assert response.json()['version_count'] == 0
+            assert response.json()['refresh_pending'] is False
+            assert 'forbidden detail secret' not in response.text
+        finally:
+            release.set()
+            worker.result(timeout=5)
+
+
+def test_forbidden_or_unknown_mail_is_rejected_without_waiting_for_collector(pilot_app, monkeypatch):
+    db, settings = pilot_app.state.db, pilot_app.state.settings
+    with db.connection() as conn:
+        conn.execute('INSERT INTO pilot_mail_bodies(character_id,mail_id,data_encrypted,last_success) VALUES(?,?,?,?)',
+                     (PILOT, 55, pilot_sync.encrypt_json(settings, {'body': 'forbidden mail secret'}), int(time.time())))
+        conn.execute("UPDATE pilot_snapshots SET status='forbidden' WHERE character_id=? AND module='mail'", (PILOT,))
+    entered, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(sso, 'refresh_pilot', lambda *_: pytest.fail('known forbidden or unknown mail must not call ESI'))
+    def collector():
+        with sso.source_lock(PILOT):
+            entered.set()
+            assert release.wait(5)
+    with TestClient(pilot_app, base_url='https://example.test') as owner, ThreadPoolExecutor() as pool:
+        switch_session(owner, pilot_app, 'owner')
+        headers = csrf(owner)
+        worker = pool.submit(collector)
+        assert entered.wait(5)
+        try:
+            response = pool.submit(owner.post, f'/api/pilots/{PILOT}/mail/55', headers=headers).result(timeout=2)
+            assert response.status_code == 404 and 'forbidden mail secret' not in response.text
+            with db.connection() as conn:
+                conn.execute("UPDATE pilot_snapshots SET status='ok' WHERE character_id=? AND module='mail'", (PILOT,))
+            response = pool.submit(owner.post, f'/api/pilots/{PILOT}/mail/999', headers=headers).result(timeout=2)
+            assert response.status_code == 404
+        finally:
+            release.set()
+            worker.result(timeout=5)

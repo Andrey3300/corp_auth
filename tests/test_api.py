@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend import sync
-from backend.constants import APP_BUILD, MODULE_SCOPES
+from backend.constants import APP_BUILD, APP_REVISION, MODULE_SCOPES
 from backend.security import digest
 from tests.conftest import csrf, switch_session
 
@@ -65,10 +65,10 @@ def admin(populated_app):
 def test_clean_start_has_only_live_authentication_and_no_fictional_data(live_app):
     with TestClient(live_app, base_url='https://example.test') as client:
         health = client.get('/api/health')
-        assert health.json() == {'ok': True, 'mode': 'live', 'build': APP_BUILD}
+        assert health.json() == {'ok': True, 'mode': 'live', 'build': APP_BUILD, 'revision': APP_REVISION}
         assert health.headers['X-Korpus-Build'] == APP_BUILD
         session = client.get('/api/session').json()
-        assert session['mode'] == 'live' and session['build'] == APP_BUILD
+        assert session['mode'] == 'live' and session['build'] == APP_BUILD and session['revision'] == APP_REVISION
         assert not session['authenticated'] and not session['characters']
         assert client.get('/api/corporations').status_code == 401
         for path in ('/api/demo/login', '/api/demo/link'):

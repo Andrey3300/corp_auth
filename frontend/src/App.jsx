@@ -4,7 +4,12 @@ import { compatibleApiResponse, compatibleSession, EXPECTED_BUILD, SERVER_MISMAT
 import { snapshotCount, structureCounts } from './structureCounts'
 import { MODULE_PERMISSIONS, initialWorkspace, isTemporaryReadError, reconcileWorkspace, restrictWorkspace, revokeWorkspace } from './workspaceData'
 import { pilotHash, pilotIdFromHash } from './pilotRoutes'
-import PilotPage from './PilotPage'
+import { rosterMatches } from './rosterSearch'
+import PilotPage, { NamesProvider, RecordList, Value } from './PilotPage'
+import { readableType, resolvedName } from './recordPresentation'
+import { formatMoney } from './moneyPresentation'
+import RosterDiagnostics from './RosterDiagnostics'
+import CorporateExtraPage from './CorporateExtraPage'
 import {
   Activity, AlertCircle, AlertTriangle, ArrowDownLeft, ArrowRight, ArrowUpRight,
   Bell, Boxes, Check, CheckCircle2, ChevronDown, ChevronRight, CircleHelp,
@@ -19,10 +24,17 @@ const MODULE_NAMES = {
 }
 const PERMISSION_NAMES = {
   members: 'Состав', contracts: 'Контракты', structures: 'Структуры', finance: 'Финансы',
+  corp_personnel: 'Корпорация · кадры и роли', corp_assets: 'Корпорация · активы',
+  corp_industry: 'Корпорация · производство и добыча', corp_market: 'Корпорация · рынок и акционеры',
+  corp_diplomacy: 'Корпорация · контакты и репутация', corp_infrastructure: 'Корпорация · инфраструктура',
+  corp_activity: 'Корпорация · проекты и бои',
   pilot_finance: 'Пилот · личные финансы', pilot_assets: 'Пилот · активы', pilot_mail: 'Пилот · почта',
   pilot_contacts: 'Пилот · контакты', pilot_skills: 'Пилот · навыки и клоны', pilot_activity: 'Пилот · активность',
   pilot_location: 'Пилот · местоположение', pilot_career: 'Пилот · карьера',
 }
+const EXTENDED_PERMISSIONS = Object.keys(PERMISSION_NAMES).filter(key => key.startsWith('corp_'))
+const PILOT_PERMISSIONS = Object.keys(PERMISSION_NAMES).filter(key => key.startsWith('pilot_'))
+const personalPermissions = role => (role?.permissions || []).filter(key => PILOT_PERMISSIONS.includes(key))
 const PAGES = [
   { id: 'overview', label: 'Обзор', icon: LayoutDashboard },
   { id: 'members', label: 'Состав', icon: Users, permission: 'members' },
@@ -30,6 +42,7 @@ const PAGES = [
   { id: 'contracts', label: 'Контракты', icon: FileText, permission: 'contracts' },
   { id: 'structures', label: 'Структуры', icon: Boxes, permission: 'structures' },
   { id: 'finance', label: 'Финансы', icon: Wallet, permission: 'finance' },
+  { id: 'corporate-extra', label: 'Доп. разделы', icon: Boxes, anyPermission: EXTENDED_PERMISSIONS },
   { id: 'events', label: 'События', icon: Activity },
 ]
 const AUX_PAGES = [
@@ -107,7 +120,7 @@ function isk(value, compact = false) {
   const n = Number(value)
   if (compact && Math.abs(n) >= 1e9) return `${number(n / 1e9, 2)} млрд`
   if (compact && Math.abs(n) >= 1e6) return `${number(n / 1e6, 1)} млн`
-  return number(n, 2)
+  return formatMoney(value)
 }
 function date(value, withTime = true) {
   if (!value) return '—'
@@ -190,9 +203,13 @@ function Modal({ title, children, onClose }) {
   </div>
 }
 
+function CorporateDisclosure({ session }) {
+  return <div className="scope-disclosure"><strong>Корпоративные разрешения — только чтение</strong><p>Запрашиваются состав, контракты, структуры, финансы{session.corporate_extended_enabled ? ' и дополнительные категории ниже' : ''}. Персонаж становится источником отдельно; фактические данные зависят от игровых ролей и ESI.</p>
+    <details><summary>Показать все корпоративные права</summary><ul>{(session.corporate_disclosure || []).map(category => <li key={category.id}><strong>{category.label}</strong><span>{category.description}</span><code>{category.scopes.join(' · ')}</code></li>)}<li><strong>Полный корпоративный набор</strong><code>{(session.corporate_scopes || []).join(' · ')}</code></li></ul></details></div>
+}
 function ScopeDisclosure({ session }) {
   if (!session.pilot_data_enabled) return null
-  return <div className="scope-disclosure"><strong>Запрашиваются личные данные: финансы, активы, почта, контакты, навыки, местоположение и активность.</strong><p>Их сможет видеть владелец и назначенные роли с отдельным правом на категорию в его корпорации. В запрос также входят корпоративные разрешения; источником персонаж становится отдельно.</p><details><summary>Показать полный список запрашиваемых прав</summary><ul>{(session.pilot_disclosure || []).map(category => <li key={category.id}><strong>{category.label}</strong><span>{category.description}</span><code>{category.scopes.join(' · ')}</code></li>)}<li><strong>Корпоративные данные</strong><span>Состав, контракты, структуры, POS и кошельки корпорации — только если этот персонаж отдельно подключён как источник.</span><code>{(session.corporate_scopes || []).join(' · ')}</code></li></ul></details><p className="scope-warning">Разрешения — только чтение. CCP попросит согласие на весь перечисленный набор либо отмену. Последние снимки и накопленная история хранятся на сервере до отвязки персонажа или явного удаления. Удаление из рабочей базы не удаляет резервные копии и не отзывает доступ в CCP.</p></div>
+  return <div className="scope-disclosure"><strong>Запрашиваются личные данные: финансы, активы, почта, контакты, навыки, местоположение и активность.</strong><p>Их смогут видеть владелец, Superadmin после дополнительного подтверждения и пользователи с назначенными групповыми ролями и правом на соответствующую категорию — в том числе при проверке кандидата из другой корпорации. Роли, ограниченные корпорацией, действуют только при подтверждённой принадлежности.</p><p>После согласия в CCP сбор начинается автоматически. Каждый персонаж подтверждается отдельно; остальные персонажи аккаунта автоматически не раскрываются. В запрос также входят корпоративные разрешения; источником персонаж становится отдельно.</p><details><summary>Показать полный список запрашиваемых прав</summary><ul>{(session.pilot_disclosure || []).map(category => <li key={category.id}><strong>{category.label}</strong><span>{category.description}</span><code>{category.scopes.join(' · ')}</code></li>)}<li><strong>Корпоративные данные</strong><span>Состав, контракты, структуры и кошельки{session.corporate_extended_enabled ? ', а также дополнительные корпоративные категории' : ''} — только если этот персонаж отдельно подключён как источник.</span><code>{(session.corporate_scopes || []).join(' · ')}</code></li>{(session.corporate_disclosure || []).map(category => <li key={category.id}><strong>{category.label}</strong><span>{category.description}</span><code>{category.scopes.join(' · ')}</code></li>)}</ul></details><p className="scope-warning">Разрешения — только чтение. CCP попросит согласие на весь перечисленный набор либо отмену. Личные снимки и накопленная история хранятся на сервере до отвязки персонажа или явного удаления. Удаление из рабочей базы не удаляет резервные копии и не отзывает доступ в CCP.</p></div>
 }
 
 function LoginScreen({ session, startLogin, busy }) {
@@ -214,7 +231,7 @@ function MfaScreen({ session, onVerified, logout, notify }) {
 
 function Sidebar({ session, corp, corps, setCorp, view, navigate, logout, open, setOpen }) {
   const permissions = corp?.permissions || []
-  const showPage = page => (!page.permission || permissions.includes(page.permission)) && (!page.admin || session.user.is_admin)
+  const showPage = page => (!page.permission || permissions.includes(page.permission)) && (!page.anyPermission || page.anyPermission.some(p => permissions.includes(p))) && (!page.admin || session.user.is_admin)
   return <><div className={`sidebar-scrim ${open ? 'visible' : ''}`} onClick={() => setOpen(false)}/><aside className={`sidebar ${open ? 'sidebar-open' : ''}`}>
     <div className="brand"><BrandMark size={35}/><div className="brand-text"><strong>КОРПУС<span className="brand-period">.</span></strong><small>CORPORATION PLATFORM</small></div><button className="icon-button mobile-close" aria-label="Закрыть меню" onClick={() => setOpen(false)}><X size={18}/></button></div>
     <div className="corp-picker"><span className="sidebar-label">КОРПОРАЦИЯ</span><div className="corp-picker-inner"><span className="corp-emblem"><BrandMark size={22}/></span><div className="corp-picker-label"><strong>{corp?.name || 'Нет корпораций'}</strong><small>{corp?.ticker ? `[${corp.ticker}]` : 'Выберите источник'}</small></div><ChevronDown size={15}/><select aria-label="Выбрать корпорацию" value={corp?.id || ''} onChange={e => setCorp(Number(e.target.value))} disabled={!corps.length}>{!corps.length && <option value="">Нет корпораций</option>}{corps.map(c => <option key={c.id} value={c.id}>{c.name} [{c.ticker}]</option>)}</select></div></div>
@@ -230,18 +247,50 @@ function MetricCard({ icon: Icon, color, label, value, unit, detail, onClick, in
 function getSourceName(overview, state) { return overview?.sources?.find(s => s.id === state?.source_character_id)?.name }
 function MemberRow({ item, index = 0, openPilot }) {
   const name = item.name || `Персонаж #${item.id}`
+  const siteAlias = item.name_source === 'esi' && item.site_name && item.site_name !== item.name ? item.site_name : null
   return <a className="member-row" href={pilotHash(item.id)} onClick={e => {
     if (e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) { e.preventDefault(); openPilot(item.id) }
-  }} aria-label={`Страница пилота ${name}`}><span className="member-name"><Avatar name={item.name || `#${item.id}`} small variant={index}/><span><strong>{name}</strong><small>Пилот корпорации</small></span></span><span className="member-id mono" data-label="CHARACTER ID">{item.id}</span><span data-label="ПОДКЛЮЧЕНИЕ"><Badge tone={item.linked_to_site ? 'green' : 'muted'}>{item.linked_to_site ? 'Подключён' : 'Не подключён'}</Badge></span><ChevronRight className="row-chevron" size={15}/></a>
+  }} aria-label={`Страница пилота ${name}`}><span className="member-name"><Avatar name={item.name || `#${item.id}`} small variant={index}/><span><strong>{name}</strong><small>{siteAlias ? `Имя на сайте: ${siteAlias}` : item.name_source === 'site' ? 'Имя из входа на сайт' : 'Пилот корпорации'}</small></span></span><span className="member-id mono" data-label="CHARACTER ID">{item.id}</span><span data-label="ПОДКЛЮЧЕНИЕ"><Badge tone={item.linked_to_site ? 'green' : 'muted'}>{item.linked_to_site ? 'Подключён' : 'Не подключён'}</Badge></span><ChevronRight className="row-chevron" size={15}/></a>
 }
-function ContractRow({ item }) {
+function ContractDetails({ corpId, contractId, type, csrf }) {
+  const [kind, setKind] = useState('')
+  const [offset, setOffset] = useState(0)
+  const [result, setResult] = useState(null)
+  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(false)
+  const request = useRef(null)
+  useEffect(() => () => request.current?.abort(), [corpId, contractId])
+  async function load(nextKind, nextOffset = 0) {
+    request.current?.abort()
+    const controller = new AbortController()
+    request.current = controller
+    setKind(nextKind); setOffset(nextOffset); setResult(null); setError(''); setLoading(true)
+    try {
+      const value = await api(`/api/corporations/${corpId}/contracts/${encodeURIComponent(String(contractId))}/${nextKind}?offset=${nextOffset}&limit=50`, {
+        method: 'POST', csrf, signal: controller.signal, onRefusal: () => { if (!controller.signal.aborted) setResult(null) },
+      })
+      if (!controller.signal.aborted) setResult(value)
+    } catch (err) { if (!controller.signal.aborted) { setResult(null); setError(err.message) } }
+    finally { if (!controller.signal.aborted) setLoading(false) }
+  }
+  return <div className="corporate-contract-details"><p className="pilot-note">Предметы и ставки запрашиваются только по кнопке для известного корпоративного контракта. Старые контракты могут быть недоступны в ESI.</p>
+    <div className="pilot-detail-actions"><button type="button" disabled={loading} onClick={() => load('items')}>Предметы</button>{type === 'auction' && <button type="button" disabled={loading} onClick={() => load('bids')}>Ставки аукциона</button>}</div>
+    {loading && <p className="pilot-note"><LoaderCircle className="spin" size={15}/> Загружаем подробности…</p>}
+    {error && <p className="pilot-note" role="alert">{error}</p>}
+    {!loading && result && <><p className="pilot-note">{result.status === 'ok' ? 'Получено' : 'Последняя копия'}: {date(result.last_success)}{result.last_error ? ` · ${result.last_error}` : ''}</p>
+      {result.items === null ? <p className="pilot-note">Подробности недоступны.</p> : result.items.length ? <NamesProvider names={result.names}><RecordList items={result.items}/></NamesProvider> : <p className="pilot-note">В выборке записей нет.</p>}
+      {Number.isInteger(result.total) && result.total > 50 && <div className="pilot-pagination"><button type="button" className="button button-secondary" disabled={offset === 0} onClick={() => load(kind, Math.max(0, offset - 50))}>Назад</button><span>{offset + 1}–{Math.min(offset + 50, result.total)} из {result.total}</span><button type="button" className="button button-secondary" disabled={offset + 50 >= result.total} onClick={() => load(kind, offset + 50)}>Дальше</button></div>}
+    </>}
+  </div>
+}
+function ContractRow({ item, corpId, csrf, names = {} }) {
   const [open, setOpen] = useState(false)
   const value = item.price ?? item.reward
   const title = item.title || `Контракт #${item.contract_id}`
   const fields = [
     ['ID контракта', `#${item.contract_id}`], ['Тип', TYPE_LABELS[item.type] || item.type],
-    ['Статус', statusLabel(item.status)], ['Издатель', item.issuer_name || (item.issuer_id ? `#${item.issuer_id}` : null)],
-    ['Назначен', item.assignee_id ? `#${item.assignee_id}` : null], ['Принят', item.acceptor_id ? `#${item.acceptor_id}` : null],
+    ['Статус', statusLabel(item.status)], ['Издатель', item.issuer_name || resolvedName('issuer_id', item.issuer_id, names) || (item.issuer_id ? `#${item.issuer_id}` : null)],
+    ['Назначен', resolvedName('assignee_id', item.assignee_id, names) || (item.assignee_id ? `#${item.assignee_id}` : null)], ['Принят', resolvedName('acceptor_id', item.acceptor_id, names) || (item.acceptor_id ? `#${item.acceptor_id}` : null)],
     ['Создан', item.date_issued ? date(item.date_issued) : null], ['Истекает', item.date_expired ? date(item.date_expired) : null],
     ['Срок выполнения', item.days_to_complete != null ? `${item.days_to_complete} дн.` : null],
     ['Цена', item.price != null ? `${isk(item.price)} ISK` : null], ['Награда', item.reward != null ? `${isk(item.reward)} ISK` : null],
@@ -249,7 +298,7 @@ function ContractRow({ item }) {
     ['Начальная локация', item.start_location_id ? `#${item.start_location_id}` : null],
     ['Конечная локация', item.end_location_id ? `#${item.end_location_id}` : null],
   ].filter(([, v]) => v != null && v !== '')
-  return <><button type="button" className="contract-row" onClick={() => setOpen(true)} aria-label={`Карточка ${title}`}><span className="contract-main"><span className="contract-icon"><FileText size={15}/></span><span><strong>{title}</strong><small>#{item.contract_id} · {TYPE_LABELS[item.type] || item.type || 'Тип не указан'}</small></span></span><span className="contract-value" data-label="СУММА">{value !== undefined ? `${isk(value, true)} ISK` : '—'}<small>{item.price !== undefined ? 'цена' : item.reward !== undefined ? 'награда' : ''}</small></span><span data-label="СТАТУС"><Badge tone={contractTone(item.status)}>{statusLabel(item.status)}</Badge>{item._archived && <small className="archive-label">архив</small>}</span><span className="contract-date" data-label="СРОК">{date(item.date_expired, false)}</span></button>{open && <Modal title={title} onClose={() => setOpen(false)}><p className="modal-intro">Корпоративный контракт · {item._archived ? 'архивная запись, текущий статус в ESI не подтверждён' : 'последняя полученная запись ESI'}</p><dl className="detail-list">{fields.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl><div className="modal-warning"><CircleHelp size={16}/> Содержимое и ставки контракта в этой тестовой версии ещё не загружаются.</div></Modal>}</>
+  return <><button type="button" className="contract-row" onClick={() => setOpen(true)} aria-label={`Карточка ${title}`}><span className="contract-main"><span className="contract-icon"><FileText size={15}/></span><span><strong>{title}</strong><small>#{item.contract_id} · {TYPE_LABELS[item.type] || item.type || 'Тип не указан'}</small></span></span><span className="contract-value" data-label="СУММА">{value !== undefined ? `${isk(value, true)} ISK` : '—'}<small>{item.price !== undefined ? 'цена' : item.reward !== undefined ? 'награда' : ''}</small></span><span data-label="СТАТУС"><Badge tone={contractTone(item.status)}>{statusLabel(item.status)}</Badge>{item._archived && <small className="archive-label">архив</small>}</span><span className="contract-date" data-label="СРОК">{date(item.date_expired, false)}</span></button>{open && <Modal title={title} onClose={() => setOpen(false)}><p className="modal-intro">Корпоративный контракт · {item._archived ? 'архивная запись, текущий статус в ESI не подтверждён' : 'последняя полученная запись ESI'}</p><dl className="detail-list">{fields.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl><ContractDetails corpId={corpId} contractId={item.contract_id} type={item.type} csrf={csrf}/></Modal>}</>
 }
 function StructureItem({ item, isPos = false }) {
   const fuel = isPos ? (Array.isArray(item.fuels) ? item.fuels : []) : null
@@ -261,7 +310,7 @@ function EventRow({ event }) {
   return <div className="event-row"><span className="event-icon"><Icon size={14}/></span><span className="event-copy"><strong>{event.description}</strong><small>{MODULE_NAMES[event.module] || event.module} · {relative(event.created_at)}</small></span><span className="event-time">{date(event.created_at)}</span></div>
 }
 
-function Overview({ corp, overview, datasets, events, navigate, openPilot }) {
+function Overview({ corp, overview, datasets, events, navigate, openPilot, csrf, refreshing }) {
   if (!overview) return <div className="loading-panel"><LoaderCircle className="spin" size={22}/> Загружаем данные корпорации…</div>
   const states = Object.fromEntries(overview.states.map(s => [s.module, s]))
   const has = p => corp.permissions.includes(p)
@@ -287,26 +336,34 @@ function Overview({ corp, overview, datasets, events, navigate, openPilot }) {
     <div className="block-heading"><div><span className="eyebrow">ВАША КОРПОРАЦИЯ</span><h2>Сводка</h2></div><div className="heading-note"><span className="status-dot"/> По данным ESI</div></div>
     <div className="metrics-grid">{metrics.map((m, i) => <MetricCard key={m.to} {...m} index={i + 1} onClick={() => navigate(m.to)}/>)}</div>
     <div className="dashboard-grid"><div className="dashboard-left">
-      {has('members') && <section className="panel"><PanelHead icon={Users} title="Состав корпорации" subtitle="Участники по данным ESI" action="Весь состав" onAction={() => navigate('members')}/><DataState state={states.members} sourceName={getSourceName(overview, states.members)} compact/>{sortedMembers.length ? <><div className="table-labels members-labels"><span>ПИЛОТ</span><span>CHARACTER ID</span><span>НА САЙТЕ</span><span/></div>{sortedMembers.slice(0, 5).map((m, i) => <MemberRow item={m} index={i} key={m.id} openPilot={openPilot}/>)}</> : <Empty title={known('members') ? 'В списке нет участников' : 'Состав ещё не загружен'} description="Подключённые к сайту персонажи и полный состав — разные списки."/>}</section>}
-      {has('contracts') && <section className="panel"><PanelHead icon={FileText} title="Корпоративные контракты" subtitle="Последние доступные записи" action="Все контракты" onAction={() => navigate('contracts')}/><DataState state={states.contracts} sourceName={getSourceName(overview, states.contracts)} compact/>{sortedContracts.length ? <div>{sortedContracts.slice(0, 4).map(c => <ContractRow item={c} key={c.contract_id}/>)}</div> : <Empty title={known('contracts') ? 'Контрактов не найдено' : 'Контракты ещё не загружены'} description="Личные контракты в этом разделе не отображаются."/>}</section>}
+      {has('members') && <section className="panel"><PanelHead icon={Users} title="Состав корпорации" subtitle="Участники по данным ESI" action="Весь состав" onAction={() => navigate('members')}/><DataState state={states.members} sourceName={getSourceName(overview, states.members)} compact/>{sortedMembers.length ? <><div className="table-labels members-labels"><span>ПИЛОТ</span><span>CHARACTER ID</span><span>НА САЙТЕ</span><span/></div>{sortedMembers.slice(0, 5).map((m, i) => <MemberRow item={m} index={i} key={m.id} openPilot={openPilot}/>)}</> : <Empty title={!datasets.members ? (refreshing ? 'Загружаем состав…' : 'Состав недоступен') : known('members') ? 'В списке нет участников' : 'Состав ещё не загружен'} description="Подключённые к сайту персонажи и полный состав — разные списки."/>}</section>}
+      {has('contracts') && <section className="panel"><PanelHead icon={FileText} title="Корпоративные контракты" subtitle="Последние доступные записи" action="Все контракты" onAction={() => navigate('contracts')}/><DataState state={states.contracts} sourceName={getSourceName(overview, states.contracts)} compact/>{sortedContracts.length ? <div>{sortedContracts.slice(0, 4).map(c => <ContractRow item={c} key={c.contract_id} corpId={corp.id} csrf={csrf} names={datasets.contracts?.names}/>)}</div> : <Empty title={!datasets.contracts ? (refreshing ? 'Загружаем контракты…' : 'Контракты недоступны') : known('contracts') ? 'Контрактов не найдено' : 'Контракты ещё не загружены'} description="Личные контракты в этом разделе не отображаются."/>}</section>}
     </div><div className="dashboard-right">
       {has('structures') && <section className="panel"><PanelHead icon={Boxes} title="Структуры" subtitle="Цитадели и POS" action="Подробнее" onAction={() => navigate('structures')}/><DataState label="Upwell" state={states.citadels} sourceName={getSourceName(overview, states.citadels)} compact/><DataState label="POS" state={states.pos} sourceName={getSourceName(overview, states.pos)} compact/><div className="structure-overview">{[...citadels.map(item => ({ item, isPos: false })), ...pos.map(item => ({ item, isPos: true }))].slice(0, 3).map(({ item, isPos }) => <StructureItem item={item} isPos={isPos} key={item.structure_id || item.starbase_id}/>)}{!citadels.length && !pos.length && <Empty title={structuresKnown && upwellCount === 0 && posCount === 0 ? 'В последнем снимке структур нет' : 'Данные о структурах не полностью загружены'} description="Состояние последней синхронизации показано выше."/>}</div><div className="panel-bottom-line"><span>UPWELL / POS</span><span>{number(upwellCount)} / {number(posCount)}</span></div></section>}
-      <section className="panel"><PanelHead icon={Activity} title="Лента событий" subtitle="Изменения в корпорации" action="Все" onAction={() => navigate('events')}/>{events === null ? <Empty title="Лента событий недоступна" description="Не удалось загрузить события с сервера сайта."/> : events.length ? events.slice(0, 4).map(e => <EventRow key={e.id} event={e}/>) : <Empty title="Новых событий нет" description="События появятся после обнаружения изменений."/>}<div className="event-note"><span className="status-dot"/> Уведомления зависят от интервалов ESI</div></section>
+      <section className="panel"><PanelHead icon={Activity} title="Лента событий" subtitle="Изменения в корпорации" action="Все" onAction={() => navigate('events')}/>{events === null ? <Empty title={refreshing ? 'Загружаем события…' : 'Лента событий недоступна'} description={refreshing ? '' : 'Не удалось загрузить события с сервера сайта.'}/> : events.length ? events.slice(0, 4).map(e => <EventRow key={e.id} event={e}/>) : <Empty title="Новых событий нет" description="События появятся после обнаружения изменений."/>}<div className="event-note"><span className="status-dot"/> Уведомления зависят от интервалов ESI</div></section>
     </div></div>
   </>
 }
 
-function Members({ data, overview, openPilot }) {
+function Members({ data, overview, openPilot, corpId, isAdmin, screenRevision }) {
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')
   const [visible, setVisible] = useState(30)
   const all = data?.items || []
-  const items = useMemo(() => [...all].filter(m => `${m.name || ''} ${m.id}`.toLowerCase().includes(query.toLowerCase().trim()) && (filter === 'all' || (filter === 'linked' ? m.linked_to_site : !m.linked_to_site))).sort((a, b) => (a.name || String(a.id)).localeCompare(b.name || String(b.id))), [all, query, filter])
+  const items = useMemo(() => [...all].filter(m => rosterMatches(m, query) && (filter === 'all' || (filter === 'linked' ? m.linked_to_site : !m.linked_to_site))).sort((a, b) => (a.name || String(a.id)).localeCompare(b.name || String(b.id))), [all, query, filter])
   const linked = all.filter(m => m.linked_to_site).length
-  return <><SectionHead eyebrow="КОРПОРАТИВНЫЕ ДАННЫЕ / 01" title="Состав корпорации" subtitle="Полный список участников из ESI и их связь с платформой."/><div className="page-stat-strip"><div><span>ВСЕГО В СОСТАВЕ</span><strong>{data?.state?.last_success ? number(all.length) : '—'}</strong></div><div><span>ПОДКЛЮЧЕНО К САЙТУ</span><strong>{data?.state?.last_success ? number(linked) : '—'}</strong></div><div><span>БЕЗ ПОДКЛЮЧЕНИЯ</span><strong>{data?.state?.last_success ? number(all.length - linked) : '—'}</strong></div></div><section className="panel page-panel"><PanelHead icon={Users} title="Пилоты корпорации" subtitle="Связь с сайтом не означает доступ к личным данным"/><DataState state={data?.state} sourceName={getSourceName(overview, data?.state)}/><div className="filters"><label className="search-field"><Search size={16}/><span className="sr-only">Поиск пилота</span><input placeholder="Поиск по имени или ID" value={query} onChange={e => { setQuery(e.target.value); setVisible(30) }}/></label><label className="select-field"><SlidersHorizontal size={15}/><span className="sr-only">Статус подключения</span><select value={filter} onChange={e => { setFilter(e.target.value); setVisible(30) }}><option value="all">Все пилоты</option><option value="linked">Подключённые</option><option value="unlinked">Не подключённые</option></select><ChevronDown size={14}/></label><span className="filter-count">Найдено: {items.length}</span></div>{items.length ? <><div className="table-labels members-labels"><span>ПИЛОТ</span><span>CHARACTER ID</span><span>НА САЙТЕ</span><span/></div>{items.slice(0, visible).map((m, i) => <MemberRow item={m} key={m.id} index={i} openPilot={openPilot}/>)}{visible < items.length && <button className="show-more" onClick={() => setVisible(v => v + 30)}>Показать ещё <ChevronDown size={15}/></button>}</> : <Empty icon={Users} title={all.length ? 'Ничего не найдено' : data?.state?.last_success ? 'В составе нет участников' : 'Состав ещё не загружен'} description={all.length ? 'Попробуйте изменить запрос или фильтр.' : 'Нужен персонаж-источник с доступом к составу корпорации.'}/>}</section></>
+  return <><SectionHead eyebrow="КОРПОРАТИВНЫЕ ДАННЫЕ / 01" title="Состав корпорации" subtitle="Последний полученный список участников ESI и его связь с платформой."/>
+    <div className="page-stat-strip"><div><span>ВСЕГО В СОСТАВЕ</span><strong>{data?.state?.last_success ? number(all.length) : '—'}</strong></div><div><span>ПОДКЛЮЧЕНО К САЙТУ</span><strong>{data?.state?.last_success ? number(linked) : '—'}</strong></div><div><span>БЕЗ ПОДКЛЮЧЕНИЯ</span><strong>{data?.state?.last_success ? number(all.length - linked) : '—'}</strong></div></div>
+    <section className="panel page-panel"><PanelHead icon={Users} title="Пилоты корпорации" subtitle="Связь с сайтом не означает доступ к личным данным"/>
+      <DataState state={data?.state} sourceName={getSourceName(overview, data?.state)}/>
+      {data?.unresolved_names > 0 && <div className="roster-name-warning"><AlertCircle size={15}/> У {number(data.unresolved_names)} участников не получено имя; их можно найти по Character ID.</div>}
+      <div className="filters"><label className="search-field"><Search size={16}/><span className="sr-only">Поиск пилота</span><input placeholder="Поиск по имени или ID" maxLength={100} value={query} onChange={e => { setQuery(e.target.value); setVisible(30) }}/></label><label className="select-field"><SlidersHorizontal size={15}/><span className="sr-only">Статус подключения</span><select value={filter} onChange={e => { setFilter(e.target.value); setVisible(30) }}><option value="all">Все пилоты</option><option value="linked">Подключённые</option><option value="unlinked">Не подключённые</option></select><ChevronDown size={14}/></label><span className="filter-count">В снимке найдено: {items.length}</span></div>
+      {items.length ? <><div className="table-labels members-labels"><span>ПИЛОТ</span><span>CHARACTER ID</span><span>НА САЙТЕ</span><span/></div>{items.slice(0, visible).map((m, i) => <MemberRow item={m} key={m.id} index={i} openPilot={openPilot}/>)}{visible < items.length && <button className="show-more" onClick={() => setVisible(v => v + 30)}>Показать ещё <ChevronDown size={15}/></button>}</> : <Empty icon={Users} title={all.length ? 'В снимке ничего не найдено' : data?.state?.last_success ? 'В составе нет участников' : 'Состав ещё не загружен'} description={all.length ? 'Попробуйте изменить запрос или фильтр. Список сайта и снимок ESI могут отличаться.' : 'Нужен персонаж-источник с доступом к составу корпорации.'}/>}
+      {isAdmin && <RosterDiagnostics key={`${corpId}:${query}`} api={api} corpId={corpId} query={query} openPilot={openPilot} screenRevision={screenRevision}/>}
+    </section></>
 }
 
-function Contracts({ data, overview }) {
+function Contracts({ data, overview, corpId, csrf }) {
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')
   const [type, setType] = useState('all')
@@ -315,7 +372,7 @@ function Contracts({ data, overview }) {
   const snapshotCount = data?.state?.last_snapshot_count
   const archivedCount = all.filter(c => c._archived).length
   const items = useMemo(() => [...all].filter(c => `${c.contract_id} ${c.title || ''} ${c.issuer_name || ''} ${c.issuer_id || ''} ${c.assignee_id || ''} ${c.acceptor_id || ''}`.toLowerCase().includes(query.toLowerCase().trim()) && (type === 'all' || c.type === type) && (filter === 'all' || (filter === 'active' ? ACTIVE_CONTRACTS.has(c.status) && !c._archived : filter === 'archive' ? c._archived : c.status === filter))).sort((a, b) => (b.date_issued || '').localeCompare(a.date_issued || '')), [all, query, filter, type])
-  return <><SectionHead eyebrow="КОРПОРАТИВНЫЕ ДАННЫЕ / 02" title="Контракты" subtitle="Контракты корпорации; личные контракты здесь не смешиваются."/><div className="inline-notice"><CircleHelp size={17}/><span>ESI обычно возвращает контракты за последние 30 дней и находящиеся в работе. Более старые записи сохраняются только после их загрузки.</span></div><section className="panel page-panel"><PanelHead icon={FileText} title="Корпоративные контракты" subtitle="Просмотр без изменения в игре"/><DataState state={data?.state} sourceName={getSourceName(overview, data?.state)}/>{data?.state?.last_success && <p className="snapshot-note">{Number.isInteger(snapshotCount) ? <>Последняя принятая выборка ESI: <strong>{number(snapshotCount)}</strong></> : 'Количество в последней выборке пока неизвестно; появится после следующей успешной синхронизации.'} <span>· Сохранено на сайте: <strong>{number(all.length)}</strong>, из них в архиве: <strong>{number(archivedCount)}</strong></span></p>}<div className="filters"><label className="search-field"><Search size={16}/><span className="sr-only">Поиск контракта</span><input placeholder="Название, ID или издатель" value={query} onChange={e => { setQuery(e.target.value); setVisible(30) }}/></label><label className="select-field"><SlidersHorizontal size={15}/><span className="sr-only">Фильтр контрактов</span><select value={filter} onChange={e => { setFilter(e.target.value); setVisible(30) }}><option value="all">Все контракты</option><option value="active">Активные</option><option value="outstanding">Открытые</option><option value="in_progress">В работе</option><option value="archive">Архив</option></select><ChevronDown size={14}/></label><label className="select-field"><span className="sr-only">Тип контракта</span><select value={type} onChange={e => { setType(e.target.value); setVisible(30) }}><option value="all">Все типы</option><option value="courier">Доставка</option><option value="item_exchange">Обмен</option><option value="auction">Аукцион</option><option value="loan">Заём</option></select><ChevronDown size={14}/></label><span className="filter-count">Найдено: {items.length}</span></div>{items.length ? <><div className="table-labels contracts-labels"><span>КОНТРАКТ</span><span>СУММА</span><span>СТАТУС</span><span>ИСТЕКАЕТ</span></div>{items.slice(0, visible).map(c => <ContractRow key={c.contract_id} item={c}/>)}{visible < items.length && <button className="show-more" onClick={() => setVisible(v => v + 30)}>Показать ещё <ChevronDown size={15}/></button>}</> : <Empty icon={FileText} title={all.length ? 'Ничего не найдено' : 'Нет сохранённых контрактов'} description={all.length ? 'Попробуйте изменить фильтры.' : data?.state?.last_success ? 'Проверьте, что контракт относится к корпорации и доступен через ESI. Старые записи сохраняются, только если были загружены раньше.' : 'Подключите источник ESI или дождитесь синхронизации.'}/>}</section></>
+  return <><SectionHead eyebrow="КОРПОРАТИВНЫЕ ДАННЫЕ / 02" title="Контракты" subtitle="Контракты корпорации; личные контракты здесь не смешиваются."/><div className="inline-notice"><CircleHelp size={17}/><span>ESI обычно возвращает контракты за последние 30 дней и находящиеся в работе. Более старые записи сохраняются только после их загрузки.</span></div><section className="panel page-panel"><PanelHead icon={FileText} title="Корпоративные контракты" subtitle="Просмотр без изменения в игре"/><DataState state={data?.state} sourceName={getSourceName(overview, data?.state)}/>{data?.state?.last_success && <p className="snapshot-note">{Number.isInteger(snapshotCount) ? <>Последняя принятая выборка ESI: <strong>{number(snapshotCount)}</strong></> : 'Количество в последней выборке пока неизвестно; появится после следующей успешной синхронизации.'} <span>· Сохранено на сайте: <strong>{number(all.length)}</strong>, из них в архиве: <strong>{number(archivedCount)}</strong></span></p>}<div className="filters"><label className="search-field"><Search size={16}/><span className="sr-only">Поиск контракта</span><input placeholder="Название, ID или издатель" value={query} onChange={e => { setQuery(e.target.value); setVisible(30) }}/></label><label className="select-field"><SlidersHorizontal size={15}/><span className="sr-only">Фильтр контрактов</span><select value={filter} onChange={e => { setFilter(e.target.value); setVisible(30) }}><option value="all">Все контракты</option><option value="active">Активные</option><option value="outstanding">Открытые</option><option value="in_progress">В работе</option><option value="archive">Архив</option></select><ChevronDown size={14}/></label><label className="select-field"><span className="sr-only">Тип контракта</span><select value={type} onChange={e => { setType(e.target.value); setVisible(30) }}><option value="all">Все типы</option><option value="courier">Доставка</option><option value="item_exchange">Обмен</option><option value="auction">Аукцион</option><option value="loan">Заём</option></select><ChevronDown size={14}/></label><span className="filter-count">Найдено: {items.length}</span></div>{items.length ? <><div className="table-labels contracts-labels"><span>КОНТРАКТ</span><span>СУММА</span><span>СТАТУС</span><span>ИСТЕКАЕТ</span></div>{items.slice(0, visible).map(c => <ContractRow key={c.contract_id} item={c} corpId={corpId} csrf={csrf} names={data?.names}/>)}{visible < items.length && <button className="show-more" onClick={() => setVisible(v => v + 30)}>Показать ещё <ChevronDown size={15}/></button>}</> : <Empty icon={FileText} title={all.length ? 'Ничего не найдено' : 'Нет сохранённых контрактов'} description={all.length ? 'Попробуйте изменить фильтры.' : data?.state?.last_success ? 'Проверьте, что контракт относится к корпорации и доступен через ESI. Старые записи сохраняются, только если были загружены раньше.' : 'Подключите источник ESI или дождитесь синхронизации.'}/>}</section></>
 }
 
 function Structures({ datasets, overview }) {
@@ -324,10 +381,10 @@ function Structures({ datasets, overview }) {
   const pos = datasets.pos?.items || []
   const states = [datasets.citadels?.state, datasets.pos?.state]
   const counts = structureCounts(datasets.citadels, datasets.pos)
-  return <><SectionHead eyebrow="КОРПОРАТИВНЫЕ ДАННЫЕ / 03" title="Структуры" subtitle="Корпоративные Upwell-структуры и POS в одном разделе."/><div className="inline-notice"><CircleHelp size={17}/><span>Для Upwell отображается срок работы топлива, если он доступен через ESI. Это не количество блоков. Skyhooks и Sovereignty Hubs в этой версии не включены.</span></div><section className="panel page-panel"><PanelHead icon={Boxes} title="Инфраструктура" subtitle="Только просмотр · управление в игре недоступно"/><div className="two-states"><DataState label="Upwell" state={states[0]} sourceName={getSourceName(overview, states[0])}/><DataState label="POS" state={states[1]} sourceName={getSourceName(overview, states[1])}/></div><div className="tabs"><button className={filter === 'all' ? 'active' : ''} onClick={() => setFilter('all')}>Все <span>{number(counts.total)}</span></button><button className={filter === 'citadels' ? 'active' : ''} onClick={() => setFilter('citadels')}>Upwell <span>{number(counts.upwell)}</span></button><button className={filter === 'pos' ? 'active' : ''} onClick={() => setFilter('pos')}>POS <span>{number(counts.pos)}</span></button></div>{(filter === 'all' || filter === 'citadels') && (cit.length ? <div className="structure-list"><div className="list-heading">ЦИТАДЕЛИ И UPWELL</div>{cit.map(item => <StructureItem item={item} key={item.structure_id}/>)}</div> : <Empty icon={Boxes} title={counts.upwell === 0 ? 'В последнем снимке Upwell не найдено' : 'Данные Upwell ещё не загружены'} description={counts.upwell === 0 ? 'Это результат последней успешной загрузки; он мог устареть.' : 'Полный снимок ESI ещё не получен или недоступен. Проверьте состояние выше.'}/>)}{(filter === 'all' || filter === 'pos') && (pos.length ? <div className="structure-list"><div className="list-heading">ЗВЁЗДНЫЕ БАЗЫ · POS</div>{pos.map(item => <StructureItem item={item} isPos key={item.starbase_id}/>)}</div> : <Empty icon={Radio} title={counts.pos === 0 ? 'В последнем снимке POS не найдено' : 'Данные POS ещё не загружены'} description={counts.pos === 0 ? 'Это результат последней успешной загрузки; он мог устареть.' : 'Полный снимок ESI ещё не получен или недоступен. Проверьте состояние выше.'}/>)}</section></>
+  return <><SectionHead eyebrow="КОРПОРАТИВНЫЕ ДАННЫЕ / 03" title="Структуры" subtitle="Корпоративные Upwell-структуры и POS в одном разделе."/><div className="inline-notice"><CircleHelp size={17}/><span>Для Upwell отображается срок работы топлива, если он доступен через ESI. Это не количество блоков. Skyhooks и Sovereignty Hubs доступны отдельно в расширенных разделах при включении и наличии прав.</span></div><section className="panel page-panel"><PanelHead icon={Boxes} title="Инфраструктура" subtitle="Только просмотр · управление в игре недоступно"/><div className="two-states"><DataState label="Upwell" state={states[0]} sourceName={getSourceName(overview, states[0])}/><DataState label="POS" state={states[1]} sourceName={getSourceName(overview, states[1])}/></div><div className="tabs"><button className={filter === 'all' ? 'active' : ''} onClick={() => setFilter('all')}>Все <span>{number(counts.total)}</span></button><button className={filter === 'citadels' ? 'active' : ''} onClick={() => setFilter('citadels')}>Upwell <span>{number(counts.upwell)}</span></button><button className={filter === 'pos' ? 'active' : ''} onClick={() => setFilter('pos')}>POS <span>{number(counts.pos)}</span></button></div>{(filter === 'all' || filter === 'citadels') && (cit.length ? <div className="structure-list"><div className="list-heading">ЦИТАДЕЛИ И UPWELL</div>{cit.map(item => <StructureItem item={item} key={item.structure_id}/>)}</div> : <Empty icon={Boxes} title={counts.upwell === 0 ? 'В последнем снимке Upwell не найдено' : 'Данные Upwell ещё не загружены'} description={counts.upwell === 0 ? 'Это результат последней успешной загрузки; он мог устареть.' : 'Полный снимок ESI ещё не получен или недоступен. Проверьте состояние выше.'}/>)}{(filter === 'all' || filter === 'pos') && (pos.length ? <div className="structure-list"><div className="list-heading">ЗВЁЗДНЫЕ БАЗЫ · POS</div>{pos.map(item => <StructureItem item={item} isPos key={item.starbase_id}/>)}</div> : <Empty icon={Radio} title={counts.pos === 0 ? 'В последнем снимке POS не найдено' : 'Данные POS ещё не загружены'} description={counts.pos === 0 ? 'Это результат последней успешной загрузки; он мог устареть.' : 'Полный снимок ESI ещё не получен или недоступен. Проверьте состояние выше.'}/>)}</section></>
 }
 
-function Finance({ datasets, overview }) {
+function Finance({ datasets, overview, refreshing }) {
   const [tab, setTab] = useState('wallets')
   const [division, setDivision] = useState('all')
   const [fromDate, setFromDate] = useState('')
@@ -346,7 +403,7 @@ function Finance({ datasets, overview }) {
   const income = amounts.filter(x => x > 0).reduce((sum, x) => sum + x, 0)
   const expense = amounts.filter(x => x < 0).reduce((sum, x) => sum - x, 0)
   const resetVisible = setter => e => { setter(e.target.value); setVisible(30) }
-  return <><SectionHead eyebrow="КОРПОРАТИВНЫЕ ДАННЫЕ / 04" title="Финансы" subtitle="Балансы, журнал кошелька и рыночные сделки корпорации."/><div className="inline-notice"><CircleHelp size={17}/><span>Журнал и рыночные сделки — разные представления операций; их нельзя складывать. История ESI ограничена, старые данные накапливаются при работе сервиса.</span></div><section className="panel page-panel"><PanelHead icon={Wallet} title="Корпоративные финансы" subtitle="Только для чтения · ISK"/><div className="tabs">{[['wallets','Кошельки'], ['journal','Журнал'], ['transactions','Сделки']].map(([id, label]) => <button key={id} className={tab === id ? 'active' : ''} onClick={() => { setTab(id); setVisible(30) }}>{label}</button>)}</div><DataState state={data?.state} sourceName={getSourceName(overview, data?.state)}/><div className="filters"><label className="select-field"><SlidersHorizontal size={15}/><span className="sr-only">Подразделение кошелька</span><select value={division} onChange={resetVisible(setDivision)}><option value="all">Все подразделения</option>{[1,2,3,4,5,6,7].map(i => <option value={i} key={i}>Подразделение {i}</option>)}</select><ChevronDown size={14}/></label>{tab !== 'wallets' && <><label className="date-filter">С <input aria-label="С даты UTC" type="date" value={fromDate} onChange={resetVisible(setFromDate)}/></label><label className="date-filter">По <input aria-label="По дату UTC" type="date" value={toDate} onChange={resetVisible(setToDate)}/></label></>}{tab === 'journal' && <label className="select-field"><span className="sr-only">Тип операции</span><select value={direction} onChange={resetVisible(setDirection)}><option value="all">Все операции</option><option value="income">Поступления</option><option value="expense">Расходы</option></select><ChevronDown size={14}/></label>}<span className="filter-count">Записей: {items.length}</span></div>{tab === 'journal' && <div className="journal-summary"><div><span>ПОСТУПЛЕНИЯ</span><strong>{amounts.length ? `+${isk(income, true)} ISK` : '—'}</strong></div><div><span>РАСХОДЫ</span><strong>{amounts.length ? `−${isk(expense, true)} ISK` : '—'}</strong></div><p>По отфильтрованным загруженным записям журнала; история может быть неполной. Включая внутренние переводы.</p></div>}{items.length ? <>{tab === 'wallets' ? <div className="wallet-grid">{items.map(w => <div className="wallet-card" key={w.division}><IconBox icon={Wallet} color="green"/><div><span>ПОДРАЗДЕЛЕНИЕ {w.division}</span><strong>{isk(w.balance)} <small>ISK</small></strong></div></div>)}</div> : items.slice(0, visible).map(item => <div className="finance-row" key={`${item.division}-${item.id || item.transaction_id}`}><span className={`finance-icon ${(item.amount ?? (item.is_buy ? -1 : 1)) < 0 ? 'negative' : 'positive'}`}>{(item.amount ?? (item.is_buy ? -1 : 1)) < 0 ? <ArrowUpRight size={16}/> : <ArrowDownLeft size={16}/>}</span><span className="finance-copy"><strong>{tab === 'journal' ? item.description || item.ref_type?.replaceAll('_',' ') || 'Операция' : `${item.is_buy ? 'Покупка' : 'Продажа'} · ${item.type_name || `Тип #${item.type_id}`}`}</strong><small>Подразделение {item.division} · {date(item.date)}</small></span><span className="finance-amount">{tab === 'journal' ? (item.amount === undefined ? '—' : `${item.amount > 0 ? '+' : ''}${isk(item.amount)} ISK`) : `${number(item.quantity)} × ${isk(item.unit_price)} ISK`}</span></div>)}{visible < items.length && tab !== 'wallets' && <button className="show-more" onClick={() => setVisible(v => v + 30)}>Показать ещё <ChevronDown size={15}/></button>}</> : <Empty icon={Wallet} title="Нет данных для отображения" description="Проверьте разрешения источника, фильтры и состояние синхронизации."/>}</section></>
+  return <><SectionHead eyebrow="КОРПОРАТИВНЫЕ ДАННЫЕ / 04" title="Финансы" subtitle="Балансы, журнал кошелька и рыночные сделки корпорации."/><div className="inline-notice"><CircleHelp size={17}/><span>Журнал и рыночные сделки — разные представления операций; их нельзя складывать. История ESI ограничена, старые данные накапливаются при работе сервиса.</span></div><section className="panel page-panel"><PanelHead icon={Wallet} title="Корпоративные финансы" subtitle="Только для чтения · ISK"/><div className="tabs">{[['wallets','Кошельки'], ['journal','Журнал'], ['transactions','Сделки']].map(([id, label]) => <button key={id} className={tab === id ? 'active' : ''} onClick={() => { setTab(id); setVisible(30) }}>{label}</button>)}</div><DataState state={data?.state} sourceName={getSourceName(overview, data?.state)}/><div className="filters"><label className="select-field"><SlidersHorizontal size={15}/><span className="sr-only">Подразделение кошелька</span><select value={division} onChange={resetVisible(setDivision)}><option value="all">Все подразделения</option>{[1,2,3,4,5,6,7].map(i => <option value={i} key={i}>Подразделение {i}</option>)}</select><ChevronDown size={14}/></label>{tab !== 'wallets' && <><label className="date-filter">С <input aria-label="С даты UTC" type="date" value={fromDate} onChange={resetVisible(setFromDate)}/></label><label className="date-filter">По <input aria-label="По дату UTC" type="date" value={toDate} onChange={resetVisible(setToDate)}/></label></>}{tab === 'journal' && <label className="select-field"><span className="sr-only">Тип операции</span><select value={direction} onChange={resetVisible(setDirection)}><option value="all">Все операции</option><option value="income">Поступления</option><option value="expense">Расходы</option></select><ChevronDown size={14}/></label>}<span className="filter-count">Записей: {data ? items.length : '—'}</span></div>{tab === 'journal' && <div className="journal-summary"><div><span>ПОСТУПЛЕНИЯ</span><strong>{amounts.length ? `+${isk(income, true)} ISK` : '—'}</strong></div><div><span>РАСХОДЫ</span><strong>{amounts.length ? `−${isk(expense, true)} ISK` : '—'}</strong></div><p>По отфильтрованным загруженным записям журнала; история может быть неполной. Включая внутренние переводы.</p></div>}{!data && refreshing ? <div className="loading-panel"><LoaderCircle className="spin" size={20}/> Загружаем сохранённые данные…</div> : items.length ? <>{tab === 'wallets' ? <div className="wallet-grid">{items.map(w => <div className="wallet-card" key={w.division}><IconBox icon={Wallet} color="green"/><div><span>ПОДРАЗДЕЛЕНИЕ {w.division}</span><strong>{isk(w.balance)} <small>ISK</small></strong></div></div>)}</div> : <NamesProvider names={data?.names}>{items.slice(0, visible).map(item => <details className="finance-entry" key={`${item.division}-${item.id || item.transaction_id}`}><summary className="finance-row"><span className={`finance-icon ${(item.amount ?? (item.is_buy ? -1 : 1)) < 0 ? 'negative' : 'positive'}`}>{(item.amount ?? (item.is_buy ? -1 : 1)) < 0 ? <ArrowUpRight size={16}/> : <ArrowDownLeft size={16}/>}</span><span className="finance-copy"><strong>{tab === 'journal' ? (item.description?.trim() && item.description.trim() !== '-' ? item.description : readableType(item.ref_type) || 'Операция') : `${item.is_buy ? 'Покупка' : 'Продажа'} · ${item.type_name || resolvedName('type_id', item.type_id, data?.names) || `Тип #${item.type_id}`}`}</strong><small>Подразделение {item.division} · {date(item.date)}</small></span><span className="finance-amount">{tab === 'journal' ? (item.amount === undefined ? '—' : `${item.amount > 0 ? '+' : ''}${isk(item.amount)} ISK`) : `${number(item.quantity)} × ${isk(item.unit_price)} ISK`}</span><ChevronDown className="finance-chevron" size={16}/></summary><div className="finance-detail"><Value value={item}/></div></details>)}</NamesProvider>}{visible < items.length && tab !== 'wallets' && <button className="show-more" onClick={() => setVisible(v => v + 30)}>Показать ещё <ChevronDown size={15}/></button>}</> : <Empty icon={Wallet} title="Нет данных для отображения" description="Проверьте разрешения источника, фильтры и состояние синхронизации."/>}</section></>
 }
 
 function Events({ events }) {
@@ -365,8 +422,9 @@ function Characters({ session, refreshSession, notify, startAuth, openSource, op
   return <><SectionHead eyebrow="ЛИЧНЫЙ КАБИНЕТ" title="Мои персонажи" subtitle="Одна учётная запись, все ваши персонажи EVE." right={<button className="button button-primary" disabled={busy} onClick={() => startAuth('link')}><Plus size={16}/> Привязать персонажа</button>}/><ScopeDisclosure session={session}/>{session.pilot_data_enabled && <button className="text-link" disabled={busy} onClick={() => startAuth('link', [], true)}>Привязать только для идентификации</button>}<div className="inline-notice"><Shield size={17}/><span>Каждый персонаж подтверждается отдельно через EVE SSO. Закрытые данные доступны только после согласия и в пределах назначенных прав. Корпоративный источник отдельно подключает администратор сайта.</span></div><div className="character-grid">{session.characters.map((c, i) => <section className="character-card" key={c.id}><div className="character-card-top"><Avatar name={c.name} variant={i}/>{c.is_primary && <Badge tone="gold" dot={false}>ОСНОВНОЙ</Badge>}</div><h3>{c.name}</h3><p>{c.corporation_name || (c.corporation_id ? `Корпорация #${c.corporation_id}` : 'Корпорация не определена')}</p><div className="character-details"><div><span>CHARACTER ID</span><strong className="mono">{c.id}</strong></div><div><span>ИСТОЧНИК ESI</span><strong>{sourceLabel(c.source_state)}</strong></div></div>{c.scopes?.length > 0 && <p className="scope-summary">Разрешений источника ESI: {c.scopes.length} · обновлено {relative(c.source_updated_at)}</p>}<div className="character-actions"><button className="text-link" onClick={() => openPilot(c.id)}><UserRound size={14}/> Страница пилота</button>{!c.is_primary && <button className="text-link" onClick={() => primary(c.id)}><Star size={14}/> Сделать основным</button>}{session.user.is_admin && <button className="text-link" disabled={busy} onClick={openSource}><Database size={14}/> Источник</button>}<button className="text-link danger-link" onClick={() => unlink(c)}><Trash2 size={14}/> Отвязать</button></div></section>)}</div><div className="subtle-footnote"><ShieldCheck size={15}/> Каждый дополнительный персонаж подтверждается владельцем отдельно.</div></>
 }
 
-function PilotDirectory({ openPilot, screenRevision }) {
+function PilotDirectory({ openPilot, screenRevision, isAdmin }) {
   const [offset, setOffset] = useState(0)
+  const [query, setQuery] = useState('')
   const [result, setResult] = useState(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
@@ -377,24 +435,25 @@ function PilotDirectory({ openPilot, screenRevision }) {
   }, [])
   useEffect(() => {
     const controller = new AbortController()
-    setLoading(true)
-    api(`/api/pilots?offset=${offset}&limit=50`, { signal: controller.signal, onRefusal: () => setResult(null) })
+    setLoading(true); setResult(null); setError('')
+    const timer = setTimeout(() => api(`/api/pilots?offset=${offset}&limit=50&q=${encodeURIComponent(query.trim())}`, { signal: controller.signal, onRefusal: () => setResult(null) })
       .then(value => {
         if (!value || !Array.isArray(value.items) || !Number.isInteger(value.total)) throw new Error('Сервер вернул некорректный список.')
         value.items.forEach(item => { pilotHash(item.id); if (typeof item.name !== 'string') throw new Error('Некорректный пилот.') })
         if (!controller.signal.aborted) { setResult(value); setError('') }
       })
       .catch(err => { if (!controller.signal.aborted) { setResult(null); setError(err.message) } })
-      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
-    return () => controller.abort()
-  }, [offset, screenRevision, revision])
-  return <><SectionHead eyebrow="ЛИЧНЫЕ ДАННЫЕ" title="Пилоты" subtitle="Ваши персонажи и пилоты, доступные по назначенной роли и согласию владельца."/>
-    <div className="inline-notice"><ShieldCheck size={17}/><span>Доступ к составу и личным категориям — отдельные разрешения. Чужие пилоты показываются только при действующем согласии и подтверждении корпорации; ваши персонажи видны всегда.</span></div>
+      .finally(() => { if (!controller.signal.aborted) setLoading(false) }), query ? 300 : 0)
+    return () => { clearTimeout(timer); controller.abort() }
+  }, [offset, query, screenRevision, revision])
+  return <><SectionHead eyebrow="ЛИЧНЫЕ ДАННЫЕ" title="Пилоты" subtitle={isAdmin ? 'Персонажи пользователей сайта и доступные страницы по согласию.' : 'Ваши персонажи и пилоты, доступные по назначенной роли и согласию владельца.'}/>
+    <div className="inline-notice"><ShieldCheck size={17}/><span>{isAdmin ? 'Superadmin видит личные категории пилотов, подтвердивших новые условия в CCP. Для старого согласия может потребоваться обычный повторный вход. Имя на сайте само по себе не подтверждает состав и не даёт данных без согласия.' : 'Доступ к составу и личным категориям — отдельные разрешения. Групповая личная роль охватывает согласившихся пилотов сайта, в том числе кандидатов извне; роль одной корпорации ограничена проверенной принадлежностью.'}</span></div>
     <section className="panel page-panel"><PanelHead icon={UserRound} title="Доступные страницы" subtitle="Доступ к каждому разделу проверяется отдельно"/>
+      <div className="filters"><label className="search-field"><Search size={16}/><span className="sr-only">Поиск в списке пилотов</span><input placeholder="Поиск по имени или ID" maxLength={100} value={query} onChange={e => { setQuery(e.target.value); setOffset(0) }}/></label></div>
       {loading && !result ? <div className="loading-panel"><LoaderCircle className="spin" size={20}/> Загружаем список…</div> : error ? <Empty title="Список недоступен" description={error} action={<button className="button button-secondary" onClick={() => setRevision(v => v + 1)}>Повторить</button>}/> : result?.items.length ? <>
-        {result.items.map((item, index) => <a className="pilot-directory-row" key={item.id} href={pilotHash(item.id)} onClick={event => { if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) { event.preventDefault(); openPilot(item.id) } }}><Avatar name={item.name} small variant={index}/><span><strong>{item.name}</strong><small>{item.corporation_name || 'Корпорация не определена'} · #{item.id}</small></span><Badge tone={item.owned ? 'gold' : 'green'}>{item.owned ? 'Владелец' : 'По роли'}</Badge><ChevronRight size={16}/></a>)}
+        {result.items.map((item, index) => <a className="pilot-directory-row" key={item.id} href={pilotHash(item.id)} onClick={event => { if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) { event.preventDefault(); openPilot(item.id) } }}><Avatar name={item.name} small variant={index}/><span><strong>{item.name}</strong><small>{item.corporation_name || 'Корпорация не определена'} · #{item.id}</small></span><Badge tone={item.owned ? 'gold' : item.visibility === 'site_admin' ? 'muted' : 'green'}>{item.owned ? 'Владелец' : item.visibility === 'site_admin' ? 'На сайте' : item.visibility === 'admin' ? 'Superadmin' : 'По роли'}</Badge><ChevronRight size={16}/></a>)}
         <div className="pilot-pagination"><button className="button button-secondary" disabled={offset === 0 || loading} onClick={() => setOffset(value => Math.max(0, value - 50))}>Назад</button><span>{offset + 1}–{Math.min(offset + 50, result.total)} из {result.total}</span><button className="button button-secondary" disabled={offset + 50 >= result.total || loading} onClick={() => setOffset(value => value + 50)}>Дальше</button></div>
-      </> : <Empty title="Доступных пилотов нет" description="Привяжите своего персонажа или обратитесь к администратору за ролью."/>}
+      </> : <Empty title={query ? 'Пилоты не найдены' : 'Доступных пилотов нет'} description={query ? 'Попробуйте другое имя или Character ID.' : 'Привяжите своего персонажа или обратитесь к администратору за ролью.'}/>}
     </section></>
 }
 
@@ -413,14 +472,14 @@ function SourceModal({ startAuth, onClose, session }) {
   const [selected, setSelected] = useState(['members'])
   const toggle = key => setSelected(prev => prev.includes(key) ? prev.filter(x => x !== key) : [...prev, key])
   const proceed = () => {
-    const modules = session.pilot_data_enabled ? ['members', 'contracts', 'citadels', 'pos', 'wallets', 'journal', 'transactions']
+    const modules = session.pilot_data_enabled || session.corporate_extended_enabled ? ['members', 'contracts', 'citadels', 'pos', 'wallets', 'journal', 'transactions']
       : selected.flatMap(s => s === 'finance' ? ['wallets','journal','transactions'] : [s])
     startAuth('source', modules)
   }
-  return <Modal title={'Подключить источник ESI'} onClose={onClose}><p className="modal-intro">В EVE SSO выберите только своего персонажа, который уже привязан к вашей учётной записи и состоит в нужной корпорации. Его владелец сам подтверждает разрешения; пароль CCP сайту не передаётся.</p>{session.pilot_data_enabled ? <ScopeDisclosure session={session}/> : <div className="choice-list">{choices.map(c => <label className="choice" key={c.key}><input type="checkbox" checked={selected.includes(c.key)} onChange={() => toggle(c.key)}/><span className="choice-text"><strong>{c.label}</strong><small>{c.desc}</small></span></label>)}</div>}<div className="modal-warning"><AlertCircle size={16}/> Источник начнёт использоваться сразу. Повторная авторизация заменяет прежний набор разрешений персонажа; при отключённых личных данных это может потребовать их повторного согласия.</div><div className="modal-actions"><button className="button button-secondary" onClick={onClose}>Отмена</button><button className="button button-primary" onClick={proceed} disabled={!session.pilot_data_enabled && !selected.length}>Продолжить в EVE SSO <ArrowRight size={15}/></button></div></Modal>
+  return <Modal title={'Подключить источник ESI'} onClose={onClose}><p className="modal-intro">В EVE SSO выберите только своего персонажа, который уже привязан к вашей учётной записи и состоит в нужной корпорации. Его владелец сам подтверждает разрешения; пароль CCP сайту не передаётся.</p>{session.pilot_data_enabled ? <ScopeDisclosure session={session}/> : session.corporate_extended_enabled ? <CorporateDisclosure session={session}/> : <div className="choice-list">{choices.map(c => <label className="choice" key={c.key}><input type="checkbox" checked={selected.includes(c.key)} onChange={() => toggle(c.key)}/><span className="choice-text"><strong>{c.label}</strong><small>{c.desc}</small></span></label>)}</div>}<div className="modal-warning"><AlertCircle size={16}/> Источник начнёт использоваться сразу. Повторная авторизация заменяет прежний набор разрешений персонажа; при отключённых личных данных это может потребовать их повторного согласия.</div><div className="modal-actions"><button className="button button-secondary" onClick={onClose}>Отмена</button><button className="button button-primary" onClick={proceed} disabled={!session.pilot_data_enabled && !session.corporate_extended_enabled && !selected.length}>Продолжить в EVE SSO <ArrowRight size={15}/></button></div></Modal>
 }
 
-function Admin({ session, corps, notify }) {
+function Admin({ session, corps, notify, openPilot }) {
   const [users, setUsers] = useState([])
   const [roles, setRoles] = useState([])
   const [audit, setAudit] = useState([])
@@ -449,16 +508,30 @@ function Admin({ session, corps, notify }) {
   }
   async function save(e) {
     e.preventDefault()
+    const previous = roles.find(role => role.id === editId)
+    const addedPersonal = rolePermissions.filter(key => PILOT_PERMISSIONS.includes(key) && !previous?.permissions.includes(key))
+    if (editId && addedPersonal.length && !window.confirm(
+      'Изменение роли затронет все её назначения. Новые личные категории станут доступны в пределах области назначения и при подходящем согласии пилота. Область «Вся группа + кандидаты» охватывает всех подключённых пилотов с новым согласием, включая кандидатов. Продолжить?'
+    )) return
     try { await api(editId ? `/api/admin/roles/${editId}` : '/api/admin/roles', { method: editId ? 'PUT' : 'POST', body: { name: roleName, permissions: rolePermissions }, csrf: session.csrf }); setEditId(null); setRoleName(''); setRolePermissions([]); await load(); notify('Роль сохранена') } catch (err) { notify(err.message, 'error') }
+  }
+  function editRole(role) {
+    setEditId(role.id); setRoleName(role.name); setRolePermissions(role.permissions); setTab('roles')
   }
   async function removeRole(role) {
     if (!window.confirm(`Удалить роль «${role.name}»? Все её назначения будут отозваны.`)) return
     try { await api(`/api/admin/roles/${role.id}`, { method: 'DELETE', csrf: session.csrf }); if (editId === role.id) { setEditId(null); setRoleName(''); setRolePermissions([]) }; await load(); notify('Роль удалена') } catch (err) { notify(err.message, 'error') }
   }
+  const selectedRoleInfo = roles.find(role => role.id === selectedRole)
+  const selectedPersonal = personalPermissions(selectedRoleInfo)
   if (loading) return <div className="loading-panel"><LoaderCircle className="spin" size={20}/> Загружаем настройки…</div>
-  return <><SectionHead eyebrow="АДМИНИСТРИРОВАНИЕ" title="Доступ и роли" subtitle="Разрешения сайта с областью действия на корпорацию или всю группу."/><div className="inline-notice"><Shield size={17}/><span>Роли сайта не выдают игровых ролей. Superadmin назначается серверной конфигурацией и защищён дополнительным кодом в live-режиме.</span></div><section className="panel page-panel"><div className="tabs"><button className={tab === 'assignments' ? 'active' : ''} onClick={() => setTab('assignments')}>Назначения</button><button className={tab === 'roles' ? 'active' : ''} onClick={() => setTab('roles')}>Роли и разрешения</button><button className={tab === 'audit' ? 'active' : ''} onClick={() => setTab('audit')}>Аудит</button></div>
-    {tab === 'assignments' && <><PanelHead icon={Users} title="Назначить роль" subtitle="Групповая область включает все текущие и будущие корпорации группы"/><form className="admin-form" onSubmit={assign}><label>Пользователь<select className="input" value={selectedUser} onChange={e => setSelectedUser(e.target.value)} required><option value="" disabled>Выберите пользователя</option>{users.map(u => <option key={u.id} value={u.id}>{u.characters.map(c => c.name).join(', ') || u.id}</option>)}</select></label><label>Роль<select className="input" value={selectedRole} onChange={e => setSelectedRole(e.target.value)} required><option value="" disabled>Выберите роль</option>{roles.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}</select></label><label>Область<select className="input" value={scope} onChange={e => setScope(e.target.value)}><option value="group">Вся группа</option>{corps.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></label><button className="button button-primary" disabled={!selectedUser || !selectedRole}><Plus size={15}/> Назначить</button></form><div className="list-heading">ПОЛЬЗОВАТЕЛИ И НАЗНАЧЕНИЯ</div>{users.map(u => <div className="admin-user" key={u.id}><div className="admin-user-header"><Avatar small name={u.characters[0]?.name || u.id}/><div><strong>{u.characters.map(c => c.name).join(', ') || 'Пользователь без персонажа'}</strong><small>{u.characters.length} персонажей</small></div></div><div className="assignment-list">{u.assignments?.map(a => <div className="assignment" key={a.id}><span><b>{a.role_name}</b><small>{a.corporation_id ? corps.find(c => c.id === a.corporation_id)?.name || `Корпорация #${a.corporation_id}` : 'Вся группа'}</small></span><button className="icon-button" title="Отозвать роль" aria-label={`Отозвать роль ${a.role_name}`} onClick={() => revoke(a.id)}><X size={15}/></button></div>)}{u.grants?.length > 0 && <div className="legacy-note">Прямые разрешения: {u.grants.map(g => `${PERMISSION_NAMES[g.permission] || g.permission} (#${g.corporation_id})`).join(', ')}</div>}{!u.assignments?.length && !u.grants?.length && <div className="legacy-note">Нет назначенных ролей</div>}</div></div>)}</>}
-    {tab === 'roles' && <><PanelHead icon={ShieldCheck} title="Роли платформы" subtitle="Изменение роли влияет на все её назначения"/><div className="role-layout"><div className="role-list">{roles.map(r => <div className="role-row" key={r.id}><div><strong>{r.name}</strong><small>{r.permissions.map(p => PERMISSION_NAMES[p]).join(' · ') || 'Без разрешений'}</small></div><button className="text-link" onClick={() => { setEditId(r.id); setRoleName(r.name); setRolePermissions(r.permissions) }}>Изменить</button><button className="icon-button" title="Удалить роль" aria-label={`Удалить роль ${r.name}`} onClick={() => removeRole(r)}><Trash2 size={15}/></button></div>)}</div><form className="role-form" onSubmit={save}><h3>{editId ? 'Изменить роль' : 'Новая роль'}</h3><label>Название<input className="input" maxLength={80} value={roleName} onChange={e => setRoleName(e.target.value)} placeholder="Например, Наблюдатель" required/></label><span className="form-label">РАЗРЕШЕНИЯ НА ПРОСМОТР</span>{Object.entries(PERMISSION_NAMES).map(([key, label]) => <label className="check-line" key={key}><input type="checkbox" checked={rolePermissions.includes(key)} onChange={() => setRolePermissions(p => p.includes(key) ? p.filter(x => x !== key) : [...p, key])}/>{label}</label>)}<div className="form-actions"><button className="button button-primary">{editId ? 'Сохранить' : 'Создать роль'}</button>{editId && <button type="button" className="button button-secondary" onClick={() => { setEditId(null); setRoleName(''); setRolePermissions([]) }}>Отмена</button>}</div></form></div></>}
+  return <><SectionHead eyebrow="АДМИНИСТРИРОВАНИЕ" title="Доступ и роли" subtitle="Разрешения сайта с областью действия на корпорацию или всю группу."/><div className="inline-notice"><Shield size={17}/><span>Роли сайта не выдают игровых ролей. Superadmin после дополнительного кода видит все категории пилотов, подтвердивших новые условия. У остальных пользователей личные категории нужно указать в роли.</span></div><section className="panel page-panel"><div className="tabs"><button className={tab === 'assignments' ? 'active' : ''} onClick={() => setTab('assignments')}>Назначения</button><button className={tab === 'roles' ? 'active' : ''} onClick={() => setTab('roles')}>Роли и разрешения</button><button className={tab === 'audit' ? 'active' : ''} onClick={() => setTab('audit')}>Аудит</button></div>
+    {tab === 'assignments' && <><PanelHead icon={Users} title="Назначить роль" subtitle="Для личных категорий вся группа также включает согласившихся пилотов сайта и кандидатов из других корпораций"/><form className="admin-form" onSubmit={assign}><label>Пользователь<select className="input" value={selectedUser} onChange={e => setSelectedUser(e.target.value)} required><option value="" disabled>Выберите пользователя</option>{users.map(u => <option key={u.id} value={u.id}>{u.characters.map(c => c.name).join(', ') || u.id}</option>)}</select></label><label>Роль<select className="input" value={selectedRole} onChange={e => setSelectedRole(e.target.value)} required><option value="" disabled>Выберите роль</option>{roles.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}</select></label><label>Область<select className="input" value={scope} onChange={e => setScope(e.target.value)}><option value="group">Вся группа + кандидаты (личные категории)</option>{corps.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></label><button className="button button-primary" disabled={!selectedUser || !selectedRole}><Plus size={15}/> Назначить</button></form>{selectedRoleInfo && <div className={`role-access-summary ${selectedPersonal.length ? '' : 'role-access-empty'}`}><ShieldCheck size={17}/><div><strong>Роль «{selectedRoleInfo.name}» · {selectedPersonal.length ? `личные категории: ${selectedPersonal.length} из ${PILOT_PERMISSIONS.length}` : 'нет прав на личные категории'}</strong><p>{selectedPersonal.length ? selectedPersonal.map(key => PERMISSION_NAMES[key]).join(' · ') : 'Эта роль не открывает личные данные других пилотов. Доступ к своим данным и другие назначения проверяются отдельно.'}</p><p>Фактический доступ зависит также от области назначения, согласия пилота, разрешений CCP и включения личных данных на сервере.</p><button type="button" className="text-link" onClick={() => editRole(selectedRoleInfo)}>Изменить разрешения этой роли</button></div></div>}<div className="list-heading">ПОЛЬЗОВАТЕЛИ И НАЗНАЧЕНИЯ</div>{users.map(u => <div className="admin-user" key={u.id}><div className="admin-user-header"><Avatar small name={u.characters[0]?.name || u.id}/><div><strong>{u.characters.length ? u.characters.map((c, i) => <React.Fragment key={c.id}>{i > 0 && ', '}<a className="admin-char-link" href={pilotHash(c.id)} onClick={event => { if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) { event.preventDefault(); openPilot(c.id) } }}>{c.name}</a></React.Fragment>) : 'Пользователь без персонажа'}</strong><small>{u.characters.length} персонажей · нажмите имя, чтобы открыть страницу</small></div></div><div className="assignment-list">{u.assignments?.map(a => {
+      const role = roles.find(r => r.id === a.role_id)
+      const personal = personalPermissions(role)
+      return <div className="assignment" key={a.id}><span><b>{a.role_name}</b><small>{a.corporation_id ? corps.find(c => c.id === a.corporation_id)?.name || `Корпорация #${a.corporation_id}` : 'Вся группа + кандидаты (личные категории)'}</small>{role && <small className={personal.length ? 'assignment-permissions' : 'assignment-permissions assignment-permissions-empty'}>{personal.length ? `Личные категории: ${personal.map(key => PERMISSION_NAMES[key].replace('Пилот · ', '')).join(', ')}` : 'Личные категории: нет'}</small>}{role && <button type="button" className="text-link assignment-edit" onClick={() => editRole(role)}>Проверить разрешения роли</button>}</span><button className="icon-button" title="Отозвать роль" aria-label={`Отозвать роль ${a.role_name}`} onClick={() => revoke(a.id)}><X size={15}/></button></div>
+    })}{u.grants?.length > 0 && <div className="legacy-note">Прямые разрешения: {u.grants.map(g => `${PERMISSION_NAMES[g.permission] || g.permission} (#${g.corporation_id})`).join(', ')}</div>}{!u.assignments?.length && !u.grants?.length && <div className="legacy-note">Нет назначенных ролей</div>}</div></div>)}</>}
+    {tab === 'roles' && <><PanelHead icon={ShieldCheck} title="Роли платформы" subtitle="Изменение роли влияет на все её назначения"/><div className="role-layout"><div className="role-list">{roles.map(r => <div className="role-row" key={r.id}><div><strong>{r.name}</strong><small>{r.permissions.map(p => PERMISSION_NAMES[p]).join(' · ') || 'Без разрешений'}</small></div><button className="text-link" onClick={() => editRole(r)}>Изменить</button><button className="icon-button" title="Удалить роль" aria-label={`Удалить роль ${r.name}`} onClick={() => removeRole(r)}><Trash2 size={15}/></button></div>)}</div><form className="role-form" onSubmit={save}><h3>{editId ? 'Изменить роль' : 'Новая роль'}</h3><label>Название<input className="input" maxLength={80} value={roleName} onChange={e => setRoleName(e.target.value)} placeholder="Например, Наблюдатель" required/></label><span className="form-label">РАЗРЕШЕНИЯ НА ПРОСМОТР</span><p className="role-privacy-hint">Director по умолчанию не получает личные данные. Отметьте нужные категории явно. Назначение на всю группу охватывает и кандидатов вне корпораций по новым условиям согласия; назначение на одну корпорацию — только её подтверждённых участников.</p><button type="button" className="text-link" onClick={() => setRolePermissions(current => [...new Set([...current, ...PILOT_PERMISSIONS])])}>Отметить все личные категории</button><button type="button" className="text-link" onClick={() => setRolePermissions(current => [...new Set([...current, ...EXTENDED_PERMISSIONS])])}>Отметить дополнительные корпоративные категории</button>{Object.entries(PERMISSION_NAMES).map(([key, label]) => <label className="check-line" key={key}><input type="checkbox" checked={rolePermissions.includes(key)} onChange={() => setRolePermissions(p => p.includes(key) ? p.filter(x => x !== key) : [...p, key])}/>{label}</label>)}<div className="form-actions"><button className="button button-primary">{editId ? 'Сохранить' : 'Создать роль'}</button>{editId && <button type="button" className="button button-secondary" onClick={() => { setEditId(null); setRoleName(''); setRolePermissions([]) }}>Отмена</button>}</div></form></div></>}
     {tab === 'audit' && <><PanelHead icon={Shield} title="Журнал аудита" subtitle="Последние действия платформы без токенов и секретов"/>{audit.length ? audit.map((a,i) => <div className="audit-row" key={`${a.created_at}-${i}`}><span><strong>{a.action}</strong><small>{a.details || 'Действие пользователя'}</small></span><time>{date(a.created_at)}</time></div>) : <Empty title="Записей пока нет"/>}</>}
   </section></>
 }
@@ -477,8 +550,12 @@ function Integrations({ session, notify }) {
 function CorpWorkspace({ corp, session, view, navigate, openPilot, notify, openSource, refreshSession, startAuth, allCorps, screenRevision, onCorporateDenied, busy }) {
   const [workspace, setWorkspace] = useState(initialWorkspace)
   const [refreshing, setRefreshing] = useState(false)
+  const refreshingRef = useRef(false)
+  refreshingRef.current = refreshing
   const [revision, setRevision] = useState(0)
   const [syncing, setSyncing] = useState(false)
+  const [nameRefreshTick, setNameRefreshTick] = useState(0)
+  const nameRefreshAttempts = useRef(0)
   const permittedModules = Object.keys(MODULE_NAMES).filter(m => corp.permissions.includes(MODULE_PERMISSIONS[m]))
   // Restrict synchronously on a changed corporation permission, before the next
   // network round-trip or effect has completed.
@@ -493,23 +570,32 @@ function CorpWorkspace({ corp, session, view, navigate, openPilot, notify, openS
       setRefreshing(true)
       const read = async (suffix, permission, valid) => {
         let refusalReported = false
+        let timedOut = false
+        const requestController = new AbortController()
+        const cancel = () => requestController.abort()
+        controller.signal.addEventListener('abort', cancel, { once: true })
+        // A stuck local endpoint must not keep the entire screen in a loading
+        // state forever. This is a temporary read failure, not an ESI retry.
+        const timeout = setTimeout(() => { timedOut = true; cancel() }, 30000)
         const hideRefusedData = () => {
-          if (alive && !controller.signal.aborted) {
+          if (alive && !requestController.signal.aborted) {
             refusalReported = true
             setWorkspace(previous => revokeWorkspace(previous, granted, permission ? [permission] : [], !permission))
           }
         }
         try {
-          const value = await api(`/api/corporations/${corp.id}/${suffix}`, { signal: controller.signal, onRefusal: hideRefusedData })
+          const value = await api(`/api/corporations/${corp.id}/${suffix}`, { signal: requestController.signal, onRefusal: hideRefusedData })
           if (!valid(value)) throw new ApiError('Сервер вернул некорректные данные.', 502)
           if (suffix === 'overview') {
             const removed = granted.filter(p => !value.permissions.includes(p))
-            if (removed.length && alive) {
+            if (removed.length && alive && !requestController.signal.aborted) {
               setWorkspace(previous => revokeWorkspace(previous, granted, removed, removed.length === granted.length))
             }
           }
           return value
-        } catch (err) {
+        } catch (error) {
+          const err = timedOut && !controller.signal.aborted
+            ? new ApiError('Сервер слишком долго отвечает.', 408) : error
           if (alive && !controller.signal.aborted && !isTemporaryReadError(err)) {
             // A 401/403 or another definitive refusal must not leave stale
             // confidential data visible while other requests are still pending.
@@ -517,29 +603,79 @@ function CorpWorkspace({ corp, session, view, navigate, openPilot, notify, openS
             if (!permission && err.status !== 401) onCorporateDenied(corp.id, err.message)
           }
           throw err
+        } finally {
+          clearTimeout(timeout)
+          controller.signal.removeEventListener('abort', cancel)
         }
       }
+      // Commit each local response as it arrives instead of waiting for the
+      // slowest endpoint. Keep the full round to confirm denied groups only
+      // after all of their reads and the overview have succeeded together.
+      const pending = () => ({ status: 'pending' })
+      const results = { overview: pending(), events: pending(),
+        records: Object.fromEntries(permittedModules.map(module => [module, pending()])) }
+      const settle = (key, module, result) => {
+        if (!alive || controller.signal.aborted) return
+        if (module) results.records[module] = result
+        else results[key] = result
+        // React may apply the updater later, after another response arrives.
+        const current = { ...results, records: { ...results.records } }
+        setWorkspace(previous => reconcileWorkspace(previous, granted, current))
+      }
+      const track = (key, module, promise) => promise.then(
+        value => settle(key, module, { status: 'fulfilled', value }),
+        reason => settle(key, module, { status: 'rejected', reason }),
+      )
       // These read only the app's stored snapshots; none starts an ESI sync.
       const requests = [
-        read('overview', null, value => Boolean(value && value.counts && Array.isArray(value.states) && Array.isArray(value.permissions))),
-        read('events', null, Array.isArray),
-        ...permittedModules.map(m => read(`records/${m}`, MODULE_PERMISSIONS[m], value => Boolean(value && Array.isArray(value.items)))),
+        track('overview', null, read('overview', null, value => Boolean(value && value.counts && Array.isArray(value.states) && Array.isArray(value.permissions)))),
+        track('events', null, read('events', null, Array.isArray)),
+        ...permittedModules.map(m => track('records', m, read(`records/${m}`, MODULE_PERMISSIONS[m], value => Boolean(value && Array.isArray(value.items))))),
       ]
-      const results = await Promise.allSettled(requests)
-      if (!alive) return
-      setWorkspace(previous => reconcileWorkspace(previous, granted, {
-        overview: results[0], events: results[1],
-        records: Object.fromEntries(permittedModules.map((module, i) => [module, results[i + 2]])),
-      }))
-      setRefreshing(false)
+      await Promise.all(requests)
+      if (alive && !controller.signal.aborted) setRefreshing(false)
     }
     load()
     return () => { alive = false; controller.abort() }
   // CorpWorkspace is remounted on account/corporation changes; revisions refresh the screen.
   }, [corp.id, corp.permissions.join(','), revision, screenRevision, onCorporateDenied])
+  const pendingNameModule = permittedModules.find(module => datasets[module]?.names_pending)
+  const pendingNameSnapshot = pendingNameModule ? datasets[pendingNameModule] : null
+  useEffect(() => { nameRefreshAttempts.current = 0 }, [pendingNameModule])
+  useEffect(() => {
+    // Re-read only the affected authorized local module once names arrive;
+    // never trigger a corporate ESI synchronization from this screen refresh.
+    if (!pendingNameModule || !pendingNameSnapshot || refreshing) return undefined
+    const controller = new AbortController()
+    const permission = MODULE_PERMISSIONS[pendingNameModule]
+    const delay = Math.min(120000, 5000 * (2 ** Math.min(nameRefreshAttempts.current, 5)))
+    const timer = setTimeout(async () => {
+      if (document.hidden) return
+      nameRefreshAttempts.current += 1
+      const refuse = () => {
+        if (!controller.signal.aborted)
+          setWorkspace(previous => revokeWorkspace(previous, corp.permissions, [permission]))
+      }
+      try {
+        const value = await api(`/api/corporations/${corp.id}/records/${pendingNameModule}`, {
+          signal: controller.signal, onRefusal: refuse,
+        })
+        if (!value || !Array.isArray(value.items)) throw new ApiError('Сервер вернул некорректные данные.', 502)
+        if (!controller.signal.aborted) setWorkspace(previous => {
+          // Do not restore a refused permission or overwrite a newer read.
+          if (previous.blocked || previous.denied.includes(permission) || previous.datasets[pendingNameModule] !== pendingNameSnapshot) return previous
+          return { ...previous, datasets: { ...previous.datasets, [pendingNameModule]: value } }
+        })
+      } catch (err) {
+        if (!controller.signal.aborted && !isTemporaryReadError(err)) refuse()
+      } finally { if (!controller.signal.aborted) setNameRefreshTick(v => v + 1) }
+    }, delay)
+    return () => { clearTimeout(timer); controller.abort() }
+  }, [corp.id, corp.permissions.join(','), pendingNameModule, pendingNameSnapshot, refreshing, nameRefreshTick])
+
   useEffect(() => {
     if (!syncing) return undefined
-    const interval = setInterval(() => { if (!document.hidden) setRevision(r => r + 1) }, 15000)
+    const interval = setInterval(() => { if (!document.hidden && !refreshingRef.current) setRevision(r => r + 1) }, 15000)
     const timeout = setTimeout(() => setSyncing(false), 120000)
     return () => { clearInterval(interval); clearTimeout(timeout) }
   }, [syncing])
@@ -556,18 +692,19 @@ function CorpWorkspace({ corp, session, view, navigate, openPilot, notify, openS
     : <Empty title={title} description="Не удалось получить данные с сервера сайта. Попробуйте ещё раз."/>
   let page
   if (blocked && !['characters', 'admin', 'integrations'].includes(view)) page = <Empty title="Нет доступа к корпорации" description="Данные скрыты до подтверждения доступа."/>
-  else if (activePage.permission && !effectiveCorp.permissions.includes(activePage.permission)) page = <Empty title="Раздел недоступен" description="Администратор может выдать разрешение для этой корпорации."/>
+  else if ((activePage.permission && !effectiveCorp.permissions.includes(activePage.permission)) || (activePage.anyPermission && !activePage.anyPermission.some(p => effectiveCorp.permissions.includes(p)))) page = <Empty title="Раздел недоступен" description="Администратор может выдать разрешение для этой корпорации."/>
   else if (activePage.admin && !session.user.is_admin) page = <Empty title="Раздел недоступен" description="Требуются права администратора."/>
-  else if (view === 'members') page = datasets.members ? <Members data={datasets.members} overview={overview} openPilot={openPilot}/> : notLoaded('Состав недоступен')
-  else if (view === 'contracts') page = datasets.contracts ? <Contracts data={datasets.contracts} overview={overview}/> : notLoaded('Контракты недоступны')
+  else if (view === 'members') page = datasets.members ? <Members data={datasets.members} overview={overview} openPilot={openPilot} corpId={corp.id} isAdmin={session.user.is_admin} screenRevision={screenRevision}/> : notLoaded('Состав недоступен')
+  else if (view === 'contracts') page = datasets.contracts ? <Contracts data={datasets.contracts} overview={overview} corpId={effectiveCorp.id} csrf={session.csrf}/> : notLoaded('Контракты недоступны')
   else if (view === 'structures') page = datasets.citadels || datasets.pos ? <Structures datasets={datasets} overview={overview}/> : notLoaded('Структуры недоступны')
-  else if (view === 'finance') page = datasets.wallets || datasets.journal || datasets.transactions ? <Finance datasets={datasets} overview={overview}/> : notLoaded('Финансы недоступны')
+  else if (view === 'finance') page = datasets.wallets || datasets.journal || datasets.transactions ? <Finance datasets={datasets} overview={overview} refreshing={refreshing}/> : notLoaded('Финансы недоступны')
+  else if (view === 'corporate-extra') page = <CorporateExtraPage key={corp.id} corp={effectiveCorp} api={api} screenRevision={screenRevision}/>
   else if (view === 'events') page = events !== null ? <Events events={events}/> : notLoaded('Лента событий недоступна')
   else if (view === 'characters') page = <Characters session={session} refreshSession={refreshSession} notify={notify} startAuth={startAuth} openSource={openSource} openPilot={openPilot} busy={busy}/>
   else if (view === 'sources') page = overview ? <Sources corp={corp} overview={overview} openSource={openSource}/> : notLoaded('Источники недоступны')
-  else if (view === 'admin') page = <Admin session={session} corps={allCorps} notify={notify}/>
+  else if (view === 'admin') page = <Admin session={session} corps={allCorps} notify={notify} openPilot={openPilot}/>
   else if (view === 'integrations') page = <Integrations session={session} notify={notify}/>
-  else page = overview ? <Overview corp={effectiveCorp} overview={overview} datasets={datasets} events={events} navigate={navigate} openPilot={openPilot}/> : notLoaded('Обзор недоступен')
+  else page = overview ? <Overview corp={effectiveCorp} overview={overview} datasets={datasets} events={events} navigate={navigate} openPilot={openPilot} csrf={session.csrf} refreshing={refreshing}/> : notLoaded('Обзор недоступен')
   return <><div className="content-heading"><div><div className="breadcrumbs"><span>КОРПОРАТИВНЫЙ ЦЕНТР</span><ChevronRight size={13}/><b>{activePage.label.toUpperCase()}</b></div><h1>{view === 'overview' ? 'Обзор корпорации' : activePage.label}</h1><p>{view === 'overview' ? <>С возвращением, <strong>{session.user.name}</strong> <span className="hello-star">✦</span></> : corp.name + (corp.ticker ? ` · [${corp.ticker}]` : '')}</p></div><div className="content-heading-actions"><span className="heading-date"><Clock3 size={14}/> {date(Date.now() / 1000, false)}</span><button className="button button-secondary sync-button" onClick={runSync} disabled={refreshing}><RefreshCw size={15} className={refreshing ? 'spin' : ''}/> {session.user.is_admin ? 'Обновить данные' : 'Обновить экран'}</button></div></div>{error && <div className="inline-notice error-notice" role="alert"><AlertCircle size={17}/><span>{error}</span><button onClick={() => setRevision(r => r + 1)}>Повторить</button></div>}{page}<div className="subtle-footnote"><RefreshCw size={13}/><span>Экран обновляется каждые 5 минут в активной вкладке; получение из ESI зависит от кеша и доступа.</span></div><footer className="footer"><span>© КОРПУС · CORPORATION PLATFORM</span><span><ShieldCheck size={13}/> ДАННЫЕ EVE — ТОЛЬКО ДЛЯ ЧТЕНИЯ</span></footer></>
 }
 
@@ -765,9 +902,9 @@ function App() {
         {corpsError && <div className="inline-notice error-notice" role="alert"><AlertCircle size={17}/><span>{corpsError.temporary
           ? `Не удалось обновить список корпораций: ${corpsError.message} ${corps.length ? 'Показаны ранее полученные данные; права могли измениться.' : ''}`
           : corpsError.corporate ? 'Доступ к корпорации не подтверждён. Её данные скрыты.' : `Не удалось получить доступ к списку корпораций: ${corpsError.message} Данные скрыты.`}</span><button onClick={() => { loadCorps(); setScreenRevision(r => r + 1) }}>Повторить</button></div>}
-        {view === 'pilot' && pilotId ? <PilotPage key={`${session.user.id}:${pilotId}`} id={pilotId} session={session} api={api} navigate={navigate} startAuth={startAuth} notify={notify} screenRevision={screenRevision} busy={busy}/> : view === 'pilots' ? <PilotDirectory key={session.user.id} openPilot={openPilot} screenRevision={screenRevision}/> : corp ? <CorpWorkspace key={`${session.mode}:${session.user.id}:${session.user.is_admin}:${corp.id}`} corp={corp} session={session} view={view} navigate={navigate} openPilot={openPilot} notify={notify} openSource={() => setSourceOpen(true)} refreshSession={refreshSession} startAuth={startAuth} allCorps={corps} screenRevision={screenRevision} onCorporateDenied={handleCorporateDenied} busy={busy}/> : <>
+        {view === 'pilot' && pilotId ? <PilotPage key={`${session.mode}:${session.user.id}:${session.user.is_admin}:${pilotId}`} id={pilotId} session={session} api={api} navigate={navigate} startAuth={startAuth} authorizationDisclosure={<ScopeDisclosure session={session}/>} notify={notify} screenRevision={screenRevision} busy={busy}/> : view === 'pilots' ? <PilotDirectory key={session.user.id} openPilot={openPilot} screenRevision={screenRevision} isAdmin={session.user.is_admin}/> : corp ? <CorpWorkspace key={`${session.mode}:${session.user.id}:${session.user.is_admin}:${corp.id}`} corp={corp} session={session} view={view} navigate={navigate} openPilot={openPilot} notify={notify} openSource={() => setSourceOpen(true)} refreshSession={refreshSession} startAuth={startAuth} allCorps={corps} screenRevision={screenRevision} onCorporateDenied={handleCorporateDenied} busy={busy}/> : <>
           <div className="content-heading"><div><div className="breadcrumbs"><span>КОРПОРАТИВНЫЙ ЦЕНТР</span><ChevronRight size={13}/><b>{(ALL_PAGES.find(p => p.id === view)?.label || 'Обзор').toUpperCase()}</b></div><h1>{ALL_PAGES.find(p => p.id === view)?.label || 'Обзор'}</h1><p>Единая корпоративная группа</p></div></div>
-          {view === 'characters' ? <Characters session={session} refreshSession={refreshSession} notify={notify} startAuth={startAuth} openSource={() => setSourceOpen(true)} openPilot={openPilot} busy={busy}/> : view === 'admin' && session.user.is_admin ? <Admin session={session} corps={corps} notify={notify}/> : view === 'integrations' && session.user.is_admin ? <Integrations session={session} notify={notify}/> : view === 'sources' && session.user.is_admin ? <Sources corp={null} overview={null} openSource={() => setSourceOpen(true)}/> : <section className="panel"><Empty title={corpsError ? 'Список корпораций недоступен' : 'Корпорация не подключена'} description={corpsError ? 'Проверьте соединение или права и повторите попытку.' : session.user.is_admin ? 'Привяжите персонажа, затем авторизуйте его как корпоративный источник ESI.' : 'Обратитесь к администратору за доступом к корпоративным разделам.'} action={!corpsError && session.user.is_admin && <button className="button button-primary" onClick={() => setSourceOpen(true)}><Plus size={15}/> Подключить источник</button>}/></section>}
+          {view === 'characters' ? <Characters session={session} refreshSession={refreshSession} notify={notify} startAuth={startAuth} openSource={() => setSourceOpen(true)} openPilot={openPilot} busy={busy}/> : view === 'admin' && session.user.is_admin ? <Admin session={session} corps={corps} notify={notify} openPilot={openPilot}/> : view === 'integrations' && session.user.is_admin ? <Integrations session={session} notify={notify}/> : view === 'sources' && session.user.is_admin ? <Sources corp={null} overview={null} openSource={() => setSourceOpen(true)}/> : <section className="panel"><Empty title={corpsError ? 'Список корпораций недоступен' : 'Корпорация не подключена'} description={corpsError ? 'Проверьте соединение или права и повторите попытку.' : session.user.is_admin ? 'Привяжите персонажа, затем авторизуйте его как корпоративный источник ESI.' : 'Обратитесь к администратору за доступом к корпоративным разделам.'} action={!corpsError && session.user.is_admin && <button className="button button-primary" onClick={() => setSourceOpen(true)}><Plus size={15}/> Подключить источник</button>}/></section>}
         </>}
       </div>
     </main>

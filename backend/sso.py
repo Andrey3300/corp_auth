@@ -19,8 +19,9 @@ from cryptography.fernet import Fernet
 from .cache import cache_deadline
 from .config import Settings
 from .constants import ESI_COMPATIBILITY_DATE
+from .corporate_catalog import EXTENDED_MODULES
 from .db import Database, audit, dump
-from .pilot_catalog import PILOT_MODULES
+from .pilot_catalog import LEGACY_SHARING_POLICY, PILOT_MODULES
 from .security import digest
 
 SSO_BASE = 'https://login.eveonline.com'
@@ -31,6 +32,11 @@ _JWKS_LOCK = threading.Lock()
 # A fixed number prevents arbitrary pilot IDs in URLs from growing an unbounded
 # lock dictionary. Collisions only serialize unrelated characters temporarily.
 _REFRESH_LOCKS = tuple(threading.RLock() for _ in range(257))
+# Cached reads must not wait behind slow ESI/SSO calls. This separate short-lived
+# lock serializes snapshot reads with changes to consent, ACL inputs, or cache
+# status. Writers take source_lock first, then snapshot_lock; readers never
+# acquire source_lock while holding snapshot_lock.
+_SNAPSHOT_LOCKS = tuple(threading.RLock() for _ in range(257))
 # A new OAuth code can replace a character/app grant before we learn which
 # character it belongs to. Prevent an old refresh token being used in that
 # interval. Callback exchanges serialize; normal character collections do not.
@@ -49,13 +55,19 @@ def source_lock(character_id: int):
     # that no in-flight token is used after unlink has completed.
     return _REFRESH_LOCKS[character_id % len(_REFRESH_LOCKS)]
 
+
+def snapshot_lock(character_id: int):
+    return _SNAPSHOT_LOCKS[character_id % len(_SNAPSHOT_LOCKS)]
+
 # Explicit read-only ESI allowlist. POSTs are narrowly defined lookups, never
 # game mutations; no browser-controlled path, scope or URL reaches ESI.
 _ESI_GET_PATTERNS = tuple(re.compile(pattern) for pattern in (
     r'/characters/[0-9]+',
+    r'/characters/[0-9]+/corporationhistory',
     r'/corporations/[0-9]+',
     r'/corporations/[0-9]+/(?:members|contracts|structures|starbases|wallets)',
     r'/corporations/[0-9]+/starbases/[0-9]+',
+    r'/corporations/[0-9]+/contracts/[0-9]+/(?:items|bids)',
     r'/corporations/[0-9]+/wallets/[1-7]/(?:journal|transactions)',
     r'/characters/[0-9]+/mail/[0-9]+',
     r'/characters/[0-9]+/contracts/[0-9]+/(?:items|bids)',
@@ -66,8 +78,10 @@ _ESI_GET_PATTERNS = tuple(re.compile(pattern) for pattern in (
     r'/characters/[0-9]+/mercenary-tactical-operations/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
     r'/characters/[0-9]+/military-campaigns/objectives/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
     r'/killmails/[0-9]+/[0-9a-f]{40}',
+    r'/fleets/[0-9]+(?:/(?:members|wings))?',
     r'/universe/structures/[0-9]+',
     *(r'/characters/[0-9]+/' + re.escape(module.path) for module in PILOT_MODULES.values()),
+    *(re.escape(module.path).replace(re.escape('{corp_id}'), r'[0-9]+') for module in EXTENDED_MODULES.values()),
 ))
 
 
@@ -166,7 +180,8 @@ def request_json(method: str, url: str, *, headers=None, params=None, data=None,
         raise ExternalError(message, status=response.status_code, http_status=response.status_code)
     if response.status_code >= 400 or response.status_code < 200 or response.status_code >= 300:
         raise ExternalError('Сервис EVE вернул ошибку. Данные не обновлены.',
-                            status=response.status_code, http_status=response.status_code)
+                            status=response.status_code, http_status=response.status_code,
+                            cache_until=cache_deadline(response.headers))
     try:
         return response.json(), response.headers
     except ValueError as exc:
@@ -176,7 +191,8 @@ def request_json(method: str, url: str, *, headers=None, params=None, data=None,
 
 
 def authorization_url(settings: Settings, db: Database, purpose: str, user_id: str | None,
-                      session_hash: str | None, scopes: list[str]) -> tuple[str, str]:
+                      session_hash: str | None, scopes: list[str],
+                      sharing_policy: str = LEGACY_SHARING_POLICY) -> tuple[str, str]:
     state = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
@@ -187,8 +203,10 @@ def authorization_url(settings: Settings, db: Database, purpose: str, user_id: s
         # Tombstones only need to cover the lifetime of pre-deletion flows.
         conn.execute("DELETE FROM app_metadata WHERE key LIKE 'pilot_revoked:%' AND CAST(value AS INTEGER)<?",
                      (issued_ms - 620_000,))
-        conn.execute('INSERT INTO oauth_flows(state_hash,verifier_encrypted,purpose,user_id,session_hash,requested_scopes,expires_at,issued_at_ms) VALUES(?,?,?,?,?,?,?,?)',
-                     (digest(state), encrypted, purpose, user_id, session_hash, dump(scopes), int(time.time()) + 600, issued_ms))
+        conn.execute('''INSERT INTO oauth_flows(state_hash,verifier_encrypted,purpose,user_id,session_hash,
+                     requested_scopes,expires_at,issued_at_ms,sharing_policy) VALUES(?,?,?,?,?,?,?,?,?)''',
+                     (digest(state), encrypted, purpose, user_id, session_hash, dump(scopes),
+                      int(time.time()) + 600, issued_ms, sharing_policy))
     params = {'response_type': 'code', 'client_id': settings.client_id, 'redirect_uri': settings.redirect_uri,
               'state': state, 'code_challenge': challenge, 'code_challenge_method': 'S256'}
     if scopes:
@@ -469,7 +487,7 @@ def _refresh_character(settings: Settings, db: Database, character_id: int, requ
                                          headers={'User-Agent': settings.user_agent})
             except ExternalError as exc:
                 if exc.status in (400, 401):
-                    with db.connection() as conn:
+                    with snapshot_lock(character_id), db.connection() as conn:
                         conn.execute("UPDATE sources SET state='reauthorize',last_error=? WHERE character_id=?",
                                      ('Обновление токена отклонено; повторите авторизацию.', character_id))
                         conn.execute("UPDATE pilot_authorizations SET state='reauthorize' WHERE character_id=?", (character_id,))
@@ -485,7 +503,7 @@ def _refresh_character(settings: Settings, db: Database, character_id: int, requ
                 # Save the new generation before network-dependent JWT verification.
                 encrypted = Fernet(settings.token_key.encode()).encrypt(rotated.encode()).decode()
                 now = int(time.time())
-                with db.connection() as conn:
+                with snapshot_lock(character_id), db.connection() as conn:
                     conn.execute('UPDATE sources SET refresh_token_encrypted=?,updated_at=? WHERE character_id=?',
                                  (encrypted, now, character_id))
                     conn.execute('UPDATE pilot_authorizations SET refresh_token_encrypted=?,updated_at=? WHERE character_id=?',
@@ -497,7 +515,7 @@ def _refresh_character(settings: Settings, db: Database, character_id: int, requ
         if claims['character_id'] != character_id:
             raise ExternalError('Обновлённая авторизация не соответствует источнику.', status=403)
         if not char['owner_hash'] or not secrets.compare_digest(char['owner_hash'], claims['owner_hash']):
-            with db.connection() as conn:
+            with snapshot_lock(character_id), db.connection() as conn:
                 conn.execute('DELETE FROM sessions WHERE user_id=?', (char['user_id'],))
                 conn.execute("UPDATE sources SET state='reauthorize',last_error=? WHERE character_id=?",
                              ('Владелец персонажа не совпадает или не был подтверждён.', character_id))
@@ -505,7 +523,7 @@ def _refresh_character(settings: Settings, db: Database, character_id: int, requ
                 audit(conn, char['user_id'], 'character.owner_mismatch', f'character={character_id}')
             raise OwnerMismatch('Владелец источника изменился; требуется проверка привязки.', status=401)
         now = int(time.time())
-        with db.connection() as conn:
+        with snapshot_lock(character_id), db.connection() as conn:
             conn.execute('UPDATE sources SET scopes=?,updated_at=? WHERE character_id=?',
                          (dump(claims['scopes']), now, character_id))
             conn.execute('UPDATE pilot_authorizations SET scopes=?,updated_at=? WHERE character_id=?',

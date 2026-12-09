@@ -295,3 +295,14 @@ def test_unexpected_failure_after_a_page_also_preserves_cache_and_snapshot(live_
         assert state['last_snapshot_count'] == 1 and state['retry_source_after'] is None
         assert 'secret-from-exception' not in state['last_error']
         assert conn.execute("SELECT record_id FROM records WHERE module='contracts'").fetchone()['record_id'] == '7'
+
+
+def test_single_page_validation_is_conservative_and_case_insensitive():
+    from backend.cache import single_page_response
+    assert single_page_response({}, [1])
+    assert single_page_response({'x-pages': '1'}, [1])
+    assert single_page_response({'X-Pages': '0'}, [])
+    assert not single_page_response({'X-Pages': '0'}, {})
+    assert not single_page_response({'X-Pages': '2'}, [1])
+    assert not single_page_response({'X-Pages': 'invalid'}, [])
+    assert not single_page_response({'X-Pages': True}, [])

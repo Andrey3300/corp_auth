@@ -20,7 +20,7 @@ APP_ENV_KEYS = (
     'EVE_CLIENT_ID', 'PUBLIC_BASE_URL', 'EVE_REDIRECT_URI',
     'SUPERADMIN_CHARACTER_ID', 'SUPERADMIN_TOTP_SECRET', 'ESI_USER_AGENT',
     'DISCORD_BOT_TOKEN', 'DISCORD_CHANNEL_ID', 'DISABLE_WORKER', 'ALLOW_INSECURE_LOCAL',
-    'PILOT_DATA_ENABLED',
+    'PILOT_DATA_ENABLED', 'CORPORATE_EXTENDED_ENABLED',
 )
 
 
@@ -57,15 +57,19 @@ def main() -> int:
     try:
         from backend.build import frontend_build_error
         from backend.config import Settings
-        from backend.constants import APP_BUILD
+        from backend.constants import APP_BUILD, APP_REVISION
         from backend.db import check_existing_database
+        from backend.name_resolver import name_cache_crypto
         settings = Settings.from_env()
+        # Exercise the exact crypto setup used by the name resolver without
+        # opening the database or sending the key to output/network.
+        name_cache_crypto(settings.token_key)
         database_exists = check_existing_database(settings.database_path)
     except RuntimeError as exc:
         print(f'Не запущено: {exc}', file=sys.stderr)
         return 1
     except Exception:
-        print('Не удалось прочитать настройки .env.', file=sys.stderr)
+        print('Не удалось проверить настройки и файлы приложения; запуск отменён.', file=sys.stderr)
         return 1
 
     if not settings.start_worker or os.getenv('ALLOW_INSECURE_LOCAL') == '1':
@@ -100,7 +104,7 @@ def main() -> int:
         print('Внимание: live-база не найдена; при запуске будет создана новая пустая база.', file=sys.stderr)
 
     if args.check:
-        print(f'Настройки live/HTTPS и интерфейс {APP_BUILD} прошли проверку. База: {"найдена" if database_exists else "не найдена"}. Порт, туннель, DNS, сертификат, CCP SSO и ESI этой командой не проверяются.')
+        print(f'Настройки live/HTTPS, модуль названий и интерфейс {APP_BUILD} ({APP_REVISION}) прошли проверку. База: {"найдена" if database_exists else "не найдена"}. Порт, туннель, DNS, сертификат, CCP SSO и ESI этой командой не проверяются.')
         return 0
 
     # Warn clearly if an old server is still listening. Uvicorn repeats the
@@ -111,7 +115,7 @@ def main() -> int:
     except OSError:
         print(f'Не запущено: порт 127.0.0.1:{args.port} занят или недоступен. Остановите только старый экземпляр КОРПУСА и проверьте порт.', file=sys.stderr)
         return 1
-    print(f'Запуск {APP_BUILD} только на 127.0.0.1:{args.port}; для доступа нужен HTTPS-прокси.', flush=True)
+    print(f'Запуск {APP_BUILD} ({APP_REVISION}) только на 127.0.0.1:{args.port}; для доступа нужен HTTPS-прокси.', flush=True)
     import uvicorn
     uvicorn.run('backend.main:app', host='127.0.0.1', port=args.port, workers=1, access_log=False)
     return 0

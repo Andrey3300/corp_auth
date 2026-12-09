@@ -17,6 +17,7 @@ services:
       DISABLE_WORKER: ${DISABLE_WORKER:-0}
       ALLOW_INSECURE_LOCAL: ${ALLOW_INSECURE_LOCAL:-0}
       PILOT_DATA_ENABLED: ${PILOT_DATA_ENABLED:-0}
+      CORPORATE_EXTENDED_ENABLED: ${CORPORATE_EXTENDED_ENABLED:-0}
     volumes:
       - korpus-data:/app/data
     restart: unless-stopped

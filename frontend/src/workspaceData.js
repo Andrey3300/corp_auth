@@ -13,7 +13,7 @@ export function initialWorkspace() {
 // errors fail closed rather than assuming they were a network interruption.
 export function isTemporaryReadError(error) {
   const status = error?.status
-  return status === 0 || status === 408 || status === 429 || (status >= 500 && status <= 599)
+  return status === 0 || status === 408 || status === 425 || status === 429 || (status >= 500 && status <= 599)
 }
 
 export function restrictWorkspace(snapshot, granted) {
@@ -49,9 +49,10 @@ export function revokeWorkspace(snapshot, granted, permissions = [], blockAll = 
   }, granted)
 }
 
-// Reconcile independently so one temporary failure does not erase another
-// successfully loaded module. A denied group is only restored when the overview
-// and every requested record endpoint in that group confirm access together.
+// Reconcile as individual reads settle so a slow endpoint cannot block other
+// saved data. Pending reads retain their prior values but cannot confirm a
+// refused permission; confirmation requires the overview and every requested
+// record endpoint in that group to succeed in the current round.
 export function reconcileWorkspace(previous, granted, results) {
   const entries = [results.overview, results.events, ...Object.values(results.records)]
   const denied = new Set(previous.denied)
@@ -72,7 +73,7 @@ export function reconcileWorkspace(previous, granted, results) {
   }
 
   const choose = (result, old, empty) => result.status === 'fulfilled' ? result.value
-    : isTemporaryReadError(result.reason) ? old : empty
+    : result.status === 'pending' || isTemporaryReadError(result.reason) ? old : empty
   const datasets = {}
   for (const [module, result] of Object.entries(results.records)) {
     const value = choose(result, previous.datasets[module], undefined)
