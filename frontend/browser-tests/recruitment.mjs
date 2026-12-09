@@ -23,7 +23,8 @@ const waiting = () => [{ id: 'pilot_finance', label: 'Личные финанс�
 await page.route('**/api/**', async route => {
   const req = route.request(), url = new URL(req.url()), path = url.pathname
   if (path === '/api/session') return reply(route, { mode: 'live', build: 'korpus-pilot-7', revision: 'korpus-pilot-7',
-    sso_configured: true, pilot_data_enabled: true, pilot_disclosure: [], corporate_scopes: [], authenticated: mode !== 'login',
+    sso_configured: true, pilot_data_enabled: true, pilot_disclosure: [{ id: 'pilot_finance', label: 'Личные финансы',
+      description: 'Синтетическая категория', scopes: ['esi-wallet.read_character_wallet.v1'] }], corporate_scopes: [], authenticated: mode !== 'login',
     user: mode === 'login' ? null : { id: mode, name: 'Synthetic', is_admin: mode === 'admin', needs_mfa: false }, characters: [], csrf: 'test' })
   if (path === '/api/corporations') return reply(route, [])
   if (path.endsWith('/portrait')) return route.fulfill({ status: 404 })
@@ -85,6 +86,14 @@ try {
   await page.getByText('Согласие получено по прежним условиям', { exact: false }).waitFor()
   assert.equal(await page.getByRole('button', { name: 'Повторить авторизацию CCP' }).count(), 1)
   assert.equal(await page.getByRole('button', { name: 'Разрешить личные данные' }).count(), 0)
+  // Starting a new policy from the pilot's own page must disclose exactly the
+  // same audience, retention and full CCP scopes as login and character link.
+  const disclosure = page.locator('.scope-disclosure')
+  assert.equal(await disclosure.count(), 1)
+  await disclosure.getByText('Superadmin после дополнительного подтверждения', { exact: false }).waitFor()
+  await disclosure.getByText('Личные снимки и накопленная история хранятся на сервере', { exact: false }).waitFor()
+  await disclosure.getByText('Показать полный список запрашиваемых прав').click()
+  await disclosure.getByText('esi-wallet.read_character_wallet.v1', { exact: true }).waitFor()
 
   profileMode = 'disabled'; mode = 'admin'
   await page.reload()

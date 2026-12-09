@@ -369,8 +369,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         except sso.ExternalError:
                             if flow['purpose'] == 'source':
                                 raise
-                            # Owners can still log in, but no role can see their
-                            # private data until consent is rebound to a verified corp.
+                            # Current-policy group access does not depend on
+                            # affiliation. Legacy and corporation-scoped roles
+                            # remain closed until their checks can be satisfied.
                             profile = {'corporation_id': None, 'corporation_name': None, 'ticker': ''}
                     else:
                         try:

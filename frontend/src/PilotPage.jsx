@@ -290,7 +290,7 @@ function StateLine({ module }) {
     </span></div>
 }
 
-export default function PilotPage({ id, session, api, navigate, startAuth, notify, screenRevision, busy }) {
+export default function PilotPage({ id, session, api, navigate, startAuth, authorizationDisclosure, notify, screenRevision, busy }) {
   const [profile, setProfile] = useState(null)
   const [error, setError] = useState('')
   const [category, setCategory] = useState('')
@@ -640,6 +640,7 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
       <div className="pilot-notice"><ShieldCheck size={18}/><div><strong>Данные принадлежат этому пилоту</strong><p>После согласия в CCP личные категории доступны владельцу, Superadmin и назначенным ролям в пределах их прав. Кандидату не обязательно состоять в корпорации. Само наличие в составе доступ к личным данным не даёт.</p></div></div>
       {profile.worker_enabled === false && <div className="inline-notice error-notice"><AlertCircle size={16}/><span>Фоновый сбор отключён на сервере. Администратору нужно включить фоновый процесс и перезапустить КОРПУС; сохранённые снимки могут оставаться доступными.</span></div>}
       {profile.worker_error && <div className="inline-notice error-notice"><AlertCircle size={16}/><span>Не удалось выполнить фоновую обработку. Работник повторит попытку; сохранённые данные не удалены. Если сообщение не исчезает, обратитесь к администратору сервера.</span></div>}
+      {profile.pilot.owned && authorizationDisclosure}
       {profile.pilot.owned && <div className="pilot-actions"><button className="button button-secondary" onClick={() => startAuth('link')} disabled={busy}><ShieldCheck size={15}/> {profile.authorized ? 'Повторить авторизацию CCP' : 'Войти в CCP с разрешениями'}</button>{profile.authorized && <><button className="button button-secondary" disabled={syncBusy} onClick={refresh}><RefreshCw size={15}/> Проверить обновление</button><button className="text-link danger-link" onClick={stop}>Отключить и удалить личные данные</button></>}</div>}
       {profile.pilot.owned && !profile.authorized && <p className="pilot-helper">При обычном входе или привязке выберите этого персонажа в CCP и подтвердите указанные разрешения. Отдельное согласие на сайте для сбора не требуется.</p>}
       {profile.pilot.owned && profile.authorized && profile.legacy_sharing && <div className="inline-notice error-notice"><AlertCircle size={16}/><span>Согласие получено по прежним условиям. Чтобы Superadmin и роли для кандидатов получили доступ по новым условиям, при следующем обычном входе выберите этого персонажа и подтвердите разрешения в CCP. Сохранённые данные не удаляются.</span></div>}
