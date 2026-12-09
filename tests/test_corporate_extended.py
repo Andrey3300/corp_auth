@@ -400,17 +400,20 @@ def test_opt_in_worker_starts_and_visits_corporation_once(ext_app, monkeypatch):
     import types
     import backend.main as main
 
-    # Keep genuine threads but let the initial waits elapse immediately and
-    # stop after one cycle. Other tests never perform real external requests.
+    # Keep genuine threads and skip only their initial delays. After one cycle
+    # they wait for lifespan shutdown instead of racing through more cycles.
+    # The name/detail workers also stay asleep; no external request is made.
     class OneCycleStop:
         def __init__(self):
-            self.stopped = False
+            self.stopped = threading.Event()
         def wait(self, seconds):
-            return self.stopped or seconds == 60
+            if seconds in (10, 12, 15):
+                return self.stopped.is_set()
+            return self.stopped.wait()
         def is_set(self):
-            return self.stopped
+            return self.stopped.is_set()
         def set(self):
-            self.stopped = True
+            self.stopped.set()
 
     visited, done = [], threading.Event()
     monkeypatch.setattr(main, 'threading', types.SimpleNamespace(Event=OneCycleStop, Thread=threading.Thread))

@@ -65,6 +65,8 @@ def test_proxy_auth_redirect_limits_and_redacts_http_error_logs(tmp_path):
     ).stdout.strip()
 
     seen = []
+    post_sizes = []
+    post_finished = threading.Event()
 
     class Backend(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -73,6 +75,30 @@ def test_proxy_auth_redirect_limits_and_redacts_http_error_logs(tmp_path):
             self.send_header('Content-Security-Policy', "default-src 'self'")
             self.end_headers()
             self.wfile.write(b'mock backend')
+
+        def do_POST(self):
+            # Caddy's request_body limit is streaming: the backend may see the
+            # headers and a prefix, but not the complete oversized body. Wait
+            # until the proxy finishes/aborts reading before responding; the
+            # default 501 handler responds early and races the intended 413.
+            self.connection.settimeout(2)
+            size = 0
+            remaining = int(self.headers.get('Content-Length', '0'))
+            try:
+                while remaining:
+                    chunk = self.rfile.read(min(8192, remaining))
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    remaining -= len(chunk)
+            except OSError:
+                pass
+            finally:
+                post_sizes.append(size)
+                post_finished.set()
+            if not remaining:
+                self.send_response(200)
+                self.end_headers()
 
         def log_message(self, *_args):
             pass
@@ -149,11 +175,14 @@ def test_proxy_auth_redirect_limits_and_redacts_http_error_logs(tmp_path):
             assert seen[-1][1]['Cookie'] == 'flow=' + markers[3]
             assert 'Authorization' not in seen[-1][1] and 'Referer' not in seen[-1][1]
 
-            before = len(seen)
             status, _, _ = request(https_port, '/api/auth/start', method='POST', headers=auth,
                                    body=b'x' * 300_000)
             assert status == 413
-            assert len(seen) == before
+            # Some Caddy versions may reject from Content-Length before
+            # contacting the backend; otherwise at most the bounded prefix is
+            # streamed. Never claim that a streaming limit prevents all access.
+            if post_finished.wait(3):
+                assert len(post_sizes) == 1 and 0 <= post_sizes[0] <= 256 * 1024
 
             backend.shutdown()
             backend.server_close()

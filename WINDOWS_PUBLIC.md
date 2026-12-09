@@ -113,7 +113,7 @@ Pop-Location
 
 ## 4. Настройте Caddy и дополнительный пароль
 
-1. На [странице официальных релизов Caddy](https://github.com/caddyserver/caddy/releases/latest) раскройте Assets и скачайте актуальный `caddy_…_windows_amd64.zip` для обычного 64-битного ПК Intel/AMD или `windows_arm64.zip` для Windows на ARM. Распакуйте `caddy.exe` в `deploy\windows\caddy.exe`. [Проверка подписи релиза](https://caddyserver.com/docs/signature-verification) рекомендована. Используйте Caddy **2.11 или новее**; шаблон содержит ограничение размера запросов `request_body`, которое документация Caddy помечает экспериментальным.
+1. На [странице официальных релизов Caddy](https://github.com/caddyserver/caddy/releases/latest) раскройте Assets и скачайте актуальный `caddy_…_windows_amd64.zip` для обычного 64-битного ПК Intel/AMD или `windows_arm64.zip` для Windows на ARM. Распакуйте `caddy.exe` в `deploy\windows\caddy.exe`. [Проверка подписи релиза](https://caddyserver.com/docs/signature-verification) рекомендована. Используйте Caddy **2.11 или новее**; шаблон содержит ограничение размера запросов `request_body`, которое документация Caddy помечает экспериментальным. Оно проверяет тело по мере чтения: заголовки и ограниченная начальная часть запроса могут попасть на backend до отказа. Если backend отвечает, не дожидаясь чтения тела, код ответа может отличаться от 413.
 2. Создайте отдельный случайный пароль для каждого тестировщика, **не совпадающий с паролем EVE**, например:
 
    ```powershell
