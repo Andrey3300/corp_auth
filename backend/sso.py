@@ -32,6 +32,11 @@ _JWKS_LOCK = threading.Lock()
 # A fixed number prevents arbitrary pilot IDs in URLs from growing an unbounded
 # lock dictionary. Collisions only serialize unrelated characters temporarily.
 _REFRESH_LOCKS = tuple(threading.RLock() for _ in range(257))
+# Cached reads must not wait behind slow ESI/SSO calls. This separate short-lived
+# lock serializes snapshot reads with changes to consent, ACL inputs, or cache
+# status. Writers take source_lock first, then snapshot_lock; readers never
+# acquire source_lock while holding snapshot_lock.
+_SNAPSHOT_LOCKS = tuple(threading.RLock() for _ in range(257))
 # A new OAuth code can replace a character/app grant before we learn which
 # character it belongs to. Prevent an old refresh token being used in that
 # interval. Callback exchanges serialize; normal character collections do not.
@@ -49,6 +54,10 @@ def source_lock(character_id: int):
     # One process only: also held across collection and unlink/reauthorization so
     # that no in-flight token is used after unlink has completed.
     return _REFRESH_LOCKS[character_id % len(_REFRESH_LOCKS)]
+
+
+def snapshot_lock(character_id: int):
+    return _SNAPSHOT_LOCKS[character_id % len(_SNAPSHOT_LOCKS)]
 
 # Explicit read-only ESI allowlist. POSTs are narrowly defined lookups, never
 # game mutations; no browser-controlled path, scope or URL reaches ESI.
@@ -171,7 +180,8 @@ def request_json(method: str, url: str, *, headers=None, params=None, data=None,
         raise ExternalError(message, status=response.status_code, http_status=response.status_code)
     if response.status_code >= 400 or response.status_code < 200 or response.status_code >= 300:
         raise ExternalError('Сервис EVE вернул ошибку. Данные не обновлены.',
-                            status=response.status_code, http_status=response.status_code)
+                            status=response.status_code, http_status=response.status_code,
+                            cache_until=cache_deadline(response.headers))
     try:
         return response.json(), response.headers
     except ValueError as exc:
@@ -474,7 +484,7 @@ def _refresh_character(settings: Settings, db: Database, character_id: int, requ
                                          headers={'User-Agent': settings.user_agent})
             except ExternalError as exc:
                 if exc.status in (400, 401):
-                    with db.connection() as conn:
+                    with snapshot_lock(character_id), db.connection() as conn:
                         conn.execute("UPDATE sources SET state='reauthorize',last_error=? WHERE character_id=?",
                                      ('Обновление токена отклонено; повторите авторизацию.', character_id))
                         conn.execute("UPDATE pilot_authorizations SET state='reauthorize' WHERE character_id=?", (character_id,))
@@ -490,7 +500,7 @@ def _refresh_character(settings: Settings, db: Database, character_id: int, requ
                 # Save the new generation before network-dependent JWT verification.
                 encrypted = Fernet(settings.token_key.encode()).encrypt(rotated.encode()).decode()
                 now = int(time.time())
-                with db.connection() as conn:
+                with snapshot_lock(character_id), db.connection() as conn:
                     conn.execute('UPDATE sources SET refresh_token_encrypted=?,updated_at=? WHERE character_id=?',
                                  (encrypted, now, character_id))
                     conn.execute('UPDATE pilot_authorizations SET refresh_token_encrypted=?,updated_at=? WHERE character_id=?',
@@ -502,7 +512,7 @@ def _refresh_character(settings: Settings, db: Database, character_id: int, requ
         if claims['character_id'] != character_id:
             raise ExternalError('Обновлённая авторизация не соответствует источнику.', status=403)
         if not char['owner_hash'] or not secrets.compare_digest(char['owner_hash'], claims['owner_hash']):
-            with db.connection() as conn:
+            with snapshot_lock(character_id), db.connection() as conn:
                 conn.execute('DELETE FROM sessions WHERE user_id=?', (char['user_id'],))
                 conn.execute("UPDATE sources SET state='reauthorize',last_error=? WHERE character_id=?",
                              ('Владелец персонажа не совпадает или не был подтверждён.', character_id))
@@ -510,7 +520,7 @@ def _refresh_character(settings: Settings, db: Database, character_id: int, requ
                 audit(conn, char['user_id'], 'character.owner_mismatch', f'character={character_id}')
             raise OwnerMismatch('Владелец источника изменился; требуется проверка привязки.', status=401)
         now = int(time.time())
-        with db.connection() as conn:
+        with snapshot_lock(character_id), db.connection() as conn:
             conn.execute('UPDATE sources SET scopes=?,updated_at=? WHERE character_id=?',
                          (dump(claims['scopes']), now, character_id))
             conn.execute('UPDATE pilot_authorizations SET scopes=?,updated_at=? WHERE character_id=?',

@@ -134,3 +134,53 @@ test('corporation refusal clears all data until both common endpoints succeed', 
   assert.equal(restored.overview.marker, 'new')
   assert.equal(restored.datasets.members.items[0].id, 'new member')
 })
+
+test('a fast saved module is shown while unrelated reads are pending', () => {
+  const pending = { status: 'pending' }
+  const batch = {
+    overview: pending, events: pending,
+    records: { members: ok(data('fast member')), contracts: pending, citadels: pending, pos: pending },
+  }
+  const first = reconcileWorkspace(initialWorkspace(), granted, batch)
+  assert.equal(first.datasets.members.items[0].id, 'fast member')
+  assert.equal(first.overview, null)
+  assert.equal(first.datasets.contracts, undefined)
+
+  // In a refresh, pending reads keep their old values until they settle.
+  const refresh = reconcileWorkspace(old(), granted, batch)
+  assert.equal(refresh.datasets.members.items[0].id, 'fast member')
+  assert.equal(refresh.datasets.contracts.items[0].id, 'old contract')
+  assert.equal(refresh.overview.marker, 'old')
+  assert.equal(refresh.error, '')
+  batch.records.contracts = fail(503)
+  const timedOut = reconcileWorkspace(refresh, granted, batch)
+  assert.equal(timedOut.datasets.contracts.items[0].id, 'old contract')
+  assert.match(timedOut.error, /могут быть устаревшими/i)
+})
+
+test('pending reads never undo an explicit group or corporation refusal', () => {
+  const pending = { status: 'pending' }
+  const refused = revokeWorkspace(old(), granted, ['structures'])
+  const batch = {
+    overview: ok(overview()), events: pending,
+    records: { members: ok(data('new member')), contracts: pending, citadels: ok(data('new citadel')), pos: pending },
+  }
+  const waiting = reconcileWorkspace(refused, granted, batch)
+  assert(waiting.denied.includes('structures'))
+  assert.equal(waiting.datasets.citadels, undefined)
+  assert.equal(waiting.datasets.pos, undefined)
+  batch.records.pos = ok(data('new pos'))
+  const confirmed = reconcileWorkspace(waiting, granted, batch)
+  assert(!confirmed.denied.includes('structures'))
+  assert.equal(confirmed.datasets.citadels.items[0].id, 'new citadel')
+  assert.equal(confirmed.datasets.pos.items[0].id, 'new pos')
+
+  const blocked = revokeWorkspace(old(), granted, [], true)
+  const stillBlocked = reconcileWorkspace(blocked, granted, batch)
+  assert(stillBlocked.blocked)
+  assert.deepEqual(stillBlocked.datasets, {})
+  batch.events = ok([])
+  const unblocked = reconcileWorkspace(stillBlocked, granted, batch)
+  assert(!unblocked.blocked)
+  assert.equal(unblocked.datasets.members.items[0].id, 'new member')
+})

@@ -788,11 +788,11 @@ def test_personal_only_role_has_discoverable_directory_without_roster_access(pil
         assert {item['id'] for item in reader.get('/api/pilots').json()['items']} == {80000002}
 
 
-def test_waiting_for_character_lock_rechecks_session_before_personal_read(pilot_app):
+def test_waiting_for_snapshot_lock_rechecks_session_before_personal_read(pilot_app):
     assign(pilot_app)
     holding, release = threading.Event(), threading.Event()
     def holder():
-        with sso.source_lock(PILOT):
+        with sso.snapshot_lock(PILOT):
             holding.set()
             assert release.wait(5)
     with TestClient(pilot_app, base_url='https://example.test') as reader, ThreadPoolExecutor() as pool:
@@ -894,3 +894,104 @@ def test_personal_data_rechecks_session_after_slow_decryption(pilot_app, monkeyp
         release.set()
         response = future.result(timeout=5)
         assert response.status_code == 401 and 'private memo' not in response.text
+
+
+def test_cached_snapshot_and_mail_are_available_while_esi_collector_is_busy(pilot_app):
+    db, settings = pilot_app.state.db, pilot_app.state.settings
+    body = {'subject': 'cached subject', 'body': 'cached private body', 'metadata': {}}
+    with db.connection() as conn:
+        conn.execute('INSERT INTO pilot_mail_bodies(character_id,mail_id,data_encrypted,last_success) VALUES(?,?,?,?)',
+                     (PILOT, 55, pilot_sync.encrypt_json(settings, body), int(time.time())))
+    holding, release = threading.Event(), threading.Event()
+    def busy_collector():
+        with sso.source_lock(PILOT):
+            holding.set()
+            assert release.wait(5)
+    with TestClient(pilot_app, base_url='https://example.test') as owner, ThreadPoolExecutor() as pool:
+        switch_session(owner, pilot_app, 'owner')
+        job = pool.submit(busy_collector)
+        assert holding.wait(5)
+        try:
+            profile = pool.submit(owner.get, f'/api/pilots/{PILOT}')
+            data = pool.submit(owner.get, f'/api/pilots/{PILOT}/data/journal')
+            mail = pool.submit(owner.post, f'/api/pilots/{PILOT}/mail/55', headers=csrf(owner))
+            assert profile.result(timeout=2).status_code == 200
+            assert data.result(timeout=2).json()['items'][0]['description'] == 'private memo'
+            assert mail.result(timeout=2).json()['body'] == 'cached private body'
+        finally:
+            release.set()
+            job.result(timeout=5)
+
+
+def test_deleting_personal_data_serializes_with_cached_read(pilot_app, monkeypatch):
+    from backend import pilots
+    entered, release = threading.Event(), threading.Event()
+    original = pilots.decrypt_json
+    def slow_decrypt(*args):
+        result = original(*args)
+        entered.set()
+        assert release.wait(5)
+        return result
+    monkeypatch.setattr(pilots, 'decrypt_json', slow_decrypt)
+    with TestClient(pilot_app, base_url='https://example.test') as owner, ThreadPoolExecutor() as pool:
+        switch_session(owner, pilot_app, 'owner')
+        headers = csrf(owner)
+        reading = pool.submit(owner.get, f'/api/pilots/{PILOT}/data/journal')
+        assert entered.wait(5)
+        removing = pool.submit(owner.delete, f'/api/me/characters/{PILOT}/personal', headers=headers)
+        time.sleep(.05)
+        assert not removing.done()
+        release.set()
+        assert reading.result(timeout=5).status_code == 200
+        assert removing.result(timeout=5).status_code == 200
+        assert owner.get(f'/api/pilots/{PILOT}/data/journal').status_code == 403
+
+
+def test_name_enrichment_only_follows_authorized_read_and_is_purged_on_removal(pilot_app, monkeypatch):
+    db, settings = pilot_app.state.db, pilot_app.state.settings
+    pilot_sync._save_snapshot(db, settings, PILOT, PILOT_MODULES['assets'],
+                              [{'item_id': 9999999, 'type_id': 34, 'quantity': 7}], True, '', 0, None, int(time.time()))
+    resolver = pilot_app.state.names
+    calls = []
+    monkeypatch.setattr(sso, 'request_json', lambda _method, _url, **kwargs: (
+        calls.append(kwargs['json_body']) or [{'id': 34, 'category': 'inventory_type', 'name': 'Тритан'}], {}))
+    with TestClient(pilot_app, base_url='https://example.test') as owner, TestClient(pilot_app, base_url='https://example.test') as reader:
+        switch_session(owner, pilot_app, 'owner')
+        switch_session(reader, pilot_app, 'reader')
+        assert reader.get(f'/api/pilots/{PILOT}/data/assets').status_code == 404
+        assert not resolver._queue  # No lookup for a refused viewer.
+        first = owner.get(f'/api/pilots/{PILOT}/data/assets').json()
+        assert first['items'][0]['type_id'] == 34 and first['names_pending']
+        assert not calls
+        assert resolver.run_once()
+        assert calls == [[34]]  # Never send the private item ID.
+        second = owner.get(f'/api/pilots/{PILOT}/data/assets').json()
+        assert second['names']['type_id:34'] == 'Тритан' and not second['names_pending']
+        assert owner.delete(f'/api/me/characters/{PILOT}/personal', headers=csrf(owner)).status_code == 200
+        with db.connection() as conn:
+            assert not conn.execute('SELECT 1 FROM eve_public_names').fetchone()
+        assert not resolver._queue
+
+
+def test_personal_read_rechecks_role_after_slow_name_enrichment(pilot_app, monkeypatch):
+    assign(pilot_app, category='pilot_assets')
+    db, settings = pilot_app.state.db, pilot_app.state.settings
+    pilot_sync._save_snapshot(db, settings, PILOT, PILOT_MODULES['assets'],
+                              [{'item_id': 999, 'type_id': 34, 'quantity': 7}], True, '', 0, None, int(time.time()))
+    entered, release = threading.Event(), threading.Event()
+    original = pilot_app.state.names.for_payload
+    def slow_names(value):
+        result = original(value)
+        entered.set()
+        assert release.wait(5)
+        return result
+    monkeypatch.setattr(pilot_app.state.names, 'for_payload', slow_names)
+    with TestClient(pilot_app, base_url='https://example.test') as reader, ThreadPoolExecutor() as pool:
+        switch_session(reader, pilot_app, 'reader')
+        reading = pool.submit(reader.get, f'/api/pilots/{PILOT}/data/assets')
+        assert entered.wait(5)
+        with db.connection() as conn:
+            conn.execute("DELETE FROM role_assignments WHERE user_id='reader' AND role_id='private-test'")
+        release.set()
+        response = reading.result(timeout=5)
+        assert response.status_code == 404 and 'quantity' not in response.text

@@ -1,30 +1,33 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { AlertCircle, ArrowLeft, Boxes, CheckCircle2, ChevronRight, Clock3, Database, LockKeyhole, Mail, RefreshCw, ShieldCheck, Wallet } from 'lucide-react'
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { AlertCircle, ArrowLeft, Boxes, CheckCircle2, ChevronDown, ChevronRight, Clock3, Database, LockKeyhole, Mail, RefreshCw, ShieldCheck, Wallet } from 'lucide-react'
+import { readableType, recordMeta, recordTitle, resolvableField, resolvedName } from './recordPresentation'
+import { isTemporaryReadError } from './workspaceData'
 
 const FIELD_LABELS = {
   amount: 'Сумма', balance: 'Баланс', date: 'Дата', description: 'Описание', ref_type: 'Тип операции',
-  id: 'ID', item_id: 'ID предмета', type_id: 'ID типа', location_id: 'ID местоположения',
+  id: 'ID', item_id: 'ID предмета', type_id: 'Тип предмета', location_id: 'Местоположение',
   location_flag: 'Размещение', location_type: 'Тип местоположения', quantity: 'Количество',
   transaction_id: 'ID сделки', unit_price: 'Цена за единицу', is_buy: 'Покупка',
-  client_id: 'Контрагент ID', first_party_id: 'Отправитель ID', second_party_id: 'Получатель ID',
-  contract_id: 'ID контракта', issuer_id: 'Издатель ID', assignee_id: 'Получатель ID',
+  client_id: 'Контрагент', first_party_id: 'Отправитель', second_party_id: 'Получатель',
+  contract_id: 'ID контракта', issuer_id: 'Издатель', assignee_id: 'Получатель',
   date_issued: 'Создан', date_expired: 'Истекает', status: 'Статус', title: 'Название',
   price: 'Цена', reward: 'Награда', collateral: 'Залог', type: 'Тип',
   mail_id: 'ID письма', subject: 'Тема', from: 'Отправитель', timestamp: 'Дата',
-  contact_id: 'ID контакта', contact_type: 'Тип контакта', standing: 'Отношение', label_ids: 'Метки',
-  skills: 'Навыки', skill_id: 'ID навыка', trained_skill_level: 'Уровень', active_skill_level: 'Активный уровень',
+  contact_id: 'Контакт', contact_type: 'Тип контакта', standing: 'Отношение', label_ids: 'Метки',
+  skills: 'Навыки', skill_id: 'Навык', trained_skill_level: 'Уровень', active_skill_level: 'Активный уровень',
   skillpoints_in_skill: 'Очки навыка', total_sp: 'Всего очков навыков', unallocated_sp: 'Нераспределённые очки',
   queue_position: 'Место в очереди', finished_level: 'Уровень', finish_date: 'Завершение', start_date: 'Начало',
-  implant_type_id: 'ID импланта', jump_clones: 'Джамп-клоны', implants: 'Импланты',
-  solar_system_id: 'ID системы', station_id: 'ID станции', structure_id: 'ID структуры',
-  ship_type_id: 'ID типа корабля', ship_name: 'Название корабля', ship_item_id: 'ID корабля', online: 'В сети',
+  implant_type_id: 'Имплант', jump_clones: 'Джамп-клоны', implants: 'Импланты',
+  solar_system_id: 'Система', station_id: 'Станция', structure_id: 'ID структуры',
+  ship_type_id: 'Тип корабля', ship_name: 'Название корабля', ship_item_id: 'ID корабля', online: 'В сети',
   last_login: 'Последний вход', last_logout: 'Последний выход', roles: 'Роли', titles: 'Звания',
   order_id: 'ID ордера', volume_total: 'Объём', volume_remain: 'Осталось', issued: 'Размещён',
   job_id: 'ID работы', activity_id: 'ID деятельности', runs: 'Количество циклов',
   facility_id: 'ID комплекса', product_type_id: 'ID продукта', end_date: 'Завершение',
-  loyalty_points: 'Очки лояльности', corporation_id: 'ID корпорации',
+  loyalty_points: 'Очки лояльности', corporation_id: 'Корпорация',
 }
 
+const invalidRead = () => Object.assign(new Error('Сервер вернул некорректные данные.'), { status: 502 })
 const statusText = {
   ok: 'Обновлено', partial: 'Данные могут быть неполными', waiting: 'Ожидает загрузки',
   no_consent: 'Нет согласия владельца', no_scope: 'Нет разрешения ESI',
@@ -44,28 +47,43 @@ const scalar = value => {
 const formatAmount = value => Number.isFinite(Number(value))
   ? `${new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 }).format(Number(value))} ISK` : '—'
 
-function NestedArray({ items }) {
+const NamesContext = createContext({})
+export function NamesProvider({ names, children }) {
+  return <NamesContext.Provider value={names || {}}>{children}</NamesContext.Provider>
+}
+
+function NestedArray({ items, field }) {
   const [visible, setVisible] = useState(20)
   if (!items.length) return <span className="pilot-muted">Нет записей</span>
+  const objects = items.every(item => item && typeof item === 'object' && !Array.isArray(item))
+  if (objects) return <><RecordList items={items.slice(0, visible)}/>{visible < items.length &&
+    <button className="text-link" type="button" onClick={() => setVisible(v => v + 20)}>Показать ещё · {items.length - visible}</button>}</>
   return <div className="pilot-nested">{items.slice(0, visible).map((item, index) =>
-    <div className="pilot-nested-item" key={index}><Value value={item}/></div>)}
+    <div className="pilot-nested-item" key={index}><Value value={item} field={field === 'implants' ? 'implant_type_id' : field}/></div>)}
     {visible < items.length && <button className="text-link" type="button" onClick={() => setVisible(v => v + 20)}>Показать ещё · {items.length - visible}</button>}</div>
 }
-export function Value({ value }) {
-  if (Array.isArray(value)) return <NestedArray items={value}/>
+export function Value({ value, field = '', resolveField = true }) {
+  const names = useContext(NamesContext)
+  if (Array.isArray(value)) return <NestedArray items={value} field={field}/>
   if (value && typeof value === 'object') return <dl className="pilot-fields">{Object.entries(value).map(([key, item]) =>
-    <div key={key}><dt>{prettyKey(key)}</dt><dd><Value value={item}/></dd></div>)}</dl>
-  return <span className="pilot-value">{scalar(value)}</span>
+    <div key={key}><dt>{prettyKey(key)}</dt><dd><Value value={item} field={key} resolveField={resolvableField(key, value)}/></dd></div>)}</dl>
+  const name = resolveField ? resolvedName(field, value, names) : ''
+  if (name) return <span className="pilot-value">{name} <small className="resolved-id">#{String(value)}</small></span>
+  return <span className="pilot-value">{field === 'ref_type' ? readableType(value) : scalar(value)}</span>
 }
-export function RecordList({ items, details = [], onOpen, onVersions, detail, detailBusy }) {
+export function RecordList({ items, details = [], onOpen, onClose, onVersions, detail, detailBusy }) {
+  const names = useContext(NamesContext)
   return <div className="pilot-records">{items.map((item, index) => {
     const object = item && typeof item === 'object' && !Array.isArray(item) ? item : null
-    const title = object ? item.name || item.subject || item.title || item.description || item.ref_type?.replaceAll('_', ' ') || null : null
+    const title = recordTitle(item, index, names)
+    const meta = recordMeta(item, names)
     const actions = object ? details.filter(option => item[option.id_field] != null && (!option.when_field || item[option.when_field] === option.when_value)) : []
     const shown = actions.find(option => detail?.kind === option.key && detail.recordId === String(item[option.id_field]))
-    return <article className="pilot-record" key={`${item?.id ?? item?.item_id ?? item?.transaction_id ?? item?.contact_id ?? index}-${index}`}>
-      <div className="pilot-record-head"><strong>{title || `Запись ${index + 1}`}</strong><ChevronRight size={14}/></div>
-      <Value value={item}/>
+    return <details className="pilot-record" key={`${item?.id ?? item?.item_id ?? item?.transaction_id ?? item?.contact_id ?? index}-${index}`} onToggle={event => {
+      if (!event.currentTarget.open && shown) onClose?.()
+    }}>
+      <summary className="pilot-record-head"><span className="record-glyph"><Boxes size={17}/></span><span className="record-heading"><strong>{title}</strong>{meta && <small>{meta}</small>}</span><span className="record-expand">Подробнее <ChevronDown size={16}/></span></summary>
+      <div className="pilot-record-content"><Value value={item}/>
       {actions.length > 0 && <div className="pilot-detail-actions">{actions.map(option => <button type="button" key={option.key} disabled={detailBusy || option.available === false} title={option.available === false ? 'Владелец должен заново подтвердить дополнительное разрешение ESI' : undefined} onClick={() => onOpen(item, option)}>{option.label}{option.available === false ? ' · нет разрешения' : ''}</button>)}</div>}
       {shown && <div className="pilot-detail"><strong>{shown.label}</strong>{detail.loading ? <p>Загружаем подробности…</p> : detail.error ? <p>{detail.error}</p> : <>
         {detail.last_success && <small>Получено: {shortDate(detail.last_success)} (время браузера)</small>}
@@ -73,23 +91,23 @@ export function RecordList({ items, details = [], onOpen, onVersions, detail, de
         {detail.items === null ? <p>Подробности ожидают загрузки или недоступны.</p> : <Value value={detail.items}/>}
         {detail.version_count > 0 && <div className="pilot-detail-versions">
           <p>Ранее сохранённые изменения: {detail.version_count}. Это только версии, полученные сайтом, а не полная история ESI.</p>
-          {detail.versions?.map((version, index) => <details key={index}><summary>Получено: {shortDate(version.last_success)} (время браузера)</summary><Value value={version.items}/></details>)}
+          {detail.versions?.map((version, versionIndex) => <details key={versionIndex}><summary>Получено: {shortDate(version.last_success)} (время браузера)</summary><Value value={version.items}/></details>)}
           {detail.versionsError && <p role="alert">{detail.versionsError}</p>}
           {(!detail.versions || detail.nextVersionOffset !== null) && <button type="button" className="text-link" disabled={detailBusy} onClick={() => onVersions(detail.versions ? detail.nextVersionOffset : 0)}>{detail.versionsLoading ? 'Загружаем…' : detail.versions ? 'Показать ещё версии' : 'Показать предыдущие версии'}</button>}
         </div>}</>}
-      </div>}
-    </article>
+      </div>}</div>
+    </details>
   })}</div>
 }
-function DataObject({ value, details, onOpen, onVersions, detail, detailBusy }) {
+function DataObject({ value, details, onOpen, onClose, onVersions, detail, detailBusy }) {
   const field = details?.find(option => option.array_field)?.array_field
   if (field && value && typeof value === 'object' && Array.isArray(value[field])) {
     const other = Object.fromEntries(Object.entries(value).filter(([key]) => key !== field))
     return <>{Object.keys(other).length > 0 && <div className="pilot-object"><Value value={other}/></div>}
-      {value[field].length ? <RecordList items={value[field]} details={details} onOpen={onOpen} onVersions={onVersions} detail={detail} detailBusy={detailBusy}/> : <div className="pilot-empty"><Boxes size={21}/><strong>В этой выборке записей нет</strong></div>}</>
+      {value[field].length ? <RecordList items={value[field]} details={details} onOpen={onOpen} onClose={onClose} onVersions={onVersions} detail={detail} detailBusy={detailBusy}/> : <div className="pilot-empty"><Boxes size={21}/><strong>В этой выборке записей нет</strong></div>}</>
   }
   if (!field && value && typeof value === 'object' && details?.some(option => value[option.id_field] != null)) {
-    return <RecordList items={[value]} details={details} onOpen={onOpen} onVersions={onVersions} detail={detail} detailBusy={detailBusy}/>
+    return <RecordList items={[value]} details={details} onOpen={onOpen} onClose={onClose} onVersions={onVersions} detail={detail} detailBusy={detailBusy}/>
   }
   return <div className="pilot-object"><Value value={value}/></div>
 }
@@ -144,37 +162,58 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
   const [dataset, setDataset] = useState(null)
   const [dataError, setDataError] = useState('')
   const [loading, setLoading] = useState(false)
+  const dataRequest = useRef(null)
+  const [dataRun, setDataRun] = useState(0)
   const [offset, setOffset] = useState(0)
   const [mail, setMail] = useState(null)
   const [mailBusy, setMailBusy] = useState(false)
+  const [activeMailId, setActiveMailId] = useState('')
   const mailRequest = useRef(null)
   const [detail, setDetail] = useState(null)
   const [detailBusy, setDetailBusy] = useState(false)
   const detailRequest = useRef(null)
+  const [detailPollTick, setDetailPollTick] = useState(0)
+  const detailPollCount = useRef(0)
   const [revision, setRevision] = useState(0)
+  const [nameRevision, setNameRevision] = useState(0)
+  const namePollCount = useRef(0)
   const [syncBusy, setSyncBusy] = useState(false)
 
   useEffect(() => {
+    // Poll only after the previous local read has completed. A fixed interval
+    // used to abort/restart a slow request every 30 seconds indefinitely.
+    let cancelled = false
+    let timer
     const controller = new AbortController()
+    const schedule = () => { timer = setTimeout(() => { if (!document.hidden) load(); else schedule() }, 30000) }
     const load = async () => {
       try {
-        const result = await api(`/api/pilots/${id}`, { signal: controller.signal, onRefusal: () => {
-          mailRequest.current?.abort(); detailRequest.current?.abort()
-          setProfile(null); setDataset(null); setMail(null); setDetail(null)
-        } })
-        if (!controller.signal.aborted) { setProfile(result); setError('') }
-      } catch (err) {
-        if (!controller.signal.aborted) {
-          if (![0, 408, 425, 429, 500, 502, 503, 504].includes(err.status)) {
-            mailRequest.current?.abort(); detailRequest.current?.abort()
+        const result = await api(`/api/pilots/${id}`, { signal: controller.signal, onRefusal: status => {
+          if (!cancelled && !controller.signal.aborted) {
+            mailRequest.current?.abort(); detailRequest.current?.abort(); dataRequest.current?.controller.abort(); dataRequest.current = null
             setProfile(null); setDataset(null); setMail(null); setDetail(null)
+            setLoading(false); setMailBusy(false); setDetailBusy(false)
+            setError(`Ошибка запроса (${status})`)
+          }
+        } })
+        if (!result || typeof result.enabled !== 'boolean' || !result.pilot || !Array.isArray(result.categories) ||
+            result.categories.some(item => !item || !Array.isArray(item.modules))) throw invalidRead()
+        if (!cancelled) { setProfile(result); setError('') }
+      } catch (err) {
+        if (!cancelled) {
+          if (!isTemporaryReadError(err)) {
+            mailRequest.current?.abort(); detailRequest.current?.abort(); dataRequest.current?.controller.abort(); dataRequest.current = null
+            setProfile(null); setDataset(null); setMail(null); setDetail(null)
+            setLoading(false); setMailBusy(false); setDetailBusy(false)
           }
           setError(err.message)
         }
+      } finally {
+        if (!cancelled) schedule()
       }
     }
     load()
-    return () => controller.abort()
+    return () => { cancelled = true; clearTimeout(timer); controller.abort() }
   }, [id, api, revision, screenRevision])
 
   useEffect(() => {
@@ -188,35 +227,105 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
   }, [selectedCategory?.id])
   const selected = selectedCategory?.modules.find(m => m.key === moduleKey)
   const canLoad = Boolean(selected && (selected.status === 'ok' || selected.status === 'partial' || (selected.status === 'error' && selected.last_success)))
+  useEffect(() => setDataError(''), [id, category, moduleKey, offset])
+  useEffect(() => () => { dataRequest.current?.controller.abort(); dataRequest.current = null }, [])
   useEffect(() => {
-    setDataset(null); setDataError(''); setMail(null); setDetail(null)
-    if (!canLoad || !moduleKey) { setLoading(false); return undefined }
+    // One request per selection at a time. If another refresh is requested,
+    // finish the in-flight read before checking again rather than aborting a
+    // slow read every time the profile changes.
+    const key = `${id}:${category}:${moduleKey}:${offset}`
+    let active = dataRequest.current
+    if (active && (active.key !== key || active.api !== api || !canLoad)) {
+      active.controller.abort(); dataRequest.current = null; active = null
+    }
+    setDataset(current => current && current.category === category && current.moduleKey === moduleKey && current.offset === offset && canLoad ? current : null)
+    if (!canLoad || !moduleKey) { setLoading(false); return }
+    if (active) { active.dirty = true; return }
     const controller = new AbortController()
-    setLoading(true)
-    api(`/api/pilots/${id}/data/${moduleKey}?offset=${offset}&limit=50`, { signal: controller.signal, onRefusal: () => {
-      mailRequest.current?.abort(); detailRequest.current?.abort()
-      setDataset(null); setMail(null); setDetail(null)
-    } }).then(data => { if (!controller.signal.aborted) setDataset({ ...data, moduleKey, offset }) })
-      .catch(err => { if (!controller.signal.aborted) { setDataset(null); setMail(null); setDetail(null); setDataError(err.message) } })
-      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
-    return () => controller.abort()
-  }, [id, api, moduleKey, offset, selected?.status, selected?.last_success, canLoad, revision, screenRevision])
+    const request = { key, api, controller, dirty: false }
+    dataRequest.current = request
+    setDataError(''); setLoading(true)
+    api(`/api/pilots/${id}/data/${moduleKey}?offset=${offset}&limit=50`, { signal: controller.signal, onRefusal: status => {
+      if (!controller.signal.aborted) {
+        request.dirty = false
+        mailRequest.current?.abort(); detailRequest.current?.abort()
+        setDataset(null); setMail(null); setDetail(null); setMailBusy(false); setDetailBusy(false)
+        setDataError(`Ошибка запроса (${status})`)
+      }
+    } }).then(data => {
+      if (!data || typeof data !== 'object' || !Object.hasOwn(data, 'items')) throw invalidRead()
+      if (!controller.signal.aborted) setDataset({ ...data, category, moduleKey, offset })
+    }).catch(err => {
+      if (!controller.signal.aborted) {
+        if (!isTemporaryReadError(err)) {
+          request.dirty = false
+          mailRequest.current?.abort(); detailRequest.current?.abort()
+          setDataset(null); setMail(null); setDetail(null); setMailBusy(false); setDetailBusy(false)
+        }
+        setDataError(err.message)
+      }
+    }).finally(() => {
+      if (!controller.signal.aborted && dataRequest.current === request) {
+        dataRequest.current = null
+        setLoading(false)
+        if (request.dirty) setDataRun(v => v + 1)
+      }
+    })
+  }, [id, api, category, moduleKey, offset, selected?.status, selected?.last_success, canLoad, screenRevision, nameRevision, dataRun])
 
   useEffect(() => {
-    setMailBusy(false); setDetailBusy(false)
+    setMail(null); setActiveMailId(''); setDetail(null)
+    setMailBusy(false); setDetailBusy(false); namePollCount.current = 0
     return () => {
-      // Never show late responses after switching or revalidating the view.
+      // Never show late responses after switching the character or module.
       mailRequest.current?.abort(); detailRequest.current?.abort()
     }
-  }, [id, category, moduleKey, offset, revision, screenRevision])
+  }, [id, category, moduleKey, offset])
 
   useEffect(() => {
-    // Poll the site's local state only; it does not itself call ESI.
-    const timer = setInterval(() => { if (!document.hidden) setRevision(v => v + 1) }, 30000)
-    return () => clearInterval(timer)
-  }, [])
+    // Name lookups run independently on the server. Refresh only after the
+    // preceding read completes and back off if ESI is slow or unavailable.
+    if (!dataset?.names_pending || !canLoad || loading) return undefined
+    const delay = Math.min(120000, 5000 * (2 ** Math.min(namePollCount.current, 5)))
+    const timer = setTimeout(() => { if (!document.hidden) { namePollCount.current += 1; setNameRevision(v => v + 1) } }, delay)
+    return () => clearTimeout(timer)
+  }, [dataset, canLoad, loading])
 
-  const selectedItems = dataset?.moduleKey === moduleKey && dataset?.offset === offset ? dataset.items : null
+  useEffect(() => { detailPollCount.current = 0 }, [id, category, moduleKey, detail?.kind, detail?.recordId])
+  useEffect(() => {
+    // Check an open detail locally after a background refresh or name lookup.
+    // This GET never contacts ESI; it hides a detail if ESI later denied it.
+    if (!detail || detail.loading || detail.error) return undefined
+    const { kind, recordId } = detail
+    const controller = new AbortController()
+    // Even an initially fresh detail can later be refused by an independent
+    // collector. Periodically revalidate it locally while it remains open.
+    const delay = detail.refresh_pending || detail.names_pending
+      ? Math.min(120000, 5000 * (2 ** Math.min(detailPollCount.current, 5))) : 60000
+    const timer = setTimeout(async () => {
+      if (document.hidden) return
+      detailPollCount.current += 1
+      try {
+        const value = await api(`/api/pilots/${id}/details/${kind}/${encodeURIComponent(recordId)}/cached`, {
+          signal: controller.signal,
+          onRefusal: () => { if (!controller.signal.aborted) { setDetail(null); setDataset(null); setRevision(v => v + 1) } },
+        })
+        if (!controller.signal.aborted) setDetail(current => current?.kind === kind && current.recordId === recordId
+          ? { ...current, ...value, kind, recordId, versions: value.version_count ? current.versions : undefined } : current)
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          if (!isTemporaryReadError(err)) { setDetail(null); setDataset(null) }
+          else setDetail(current => current?.kind === kind && current.recordId === recordId
+            ? { ...current, last_error: `Не удалось проверить обновление: ${err.message}` } : current)
+        }
+      } finally { if (!controller.signal.aborted) setDetailPollTick(v => v + 1) }
+    }, delay)
+    return () => { clearTimeout(timer); controller.abort() }
+  }, [api, id, detail?.kind, detail?.recordId, detail?.loading, detail?.error, detail?.refresh_pending, detail?.names_pending, detailPollTick, screenRevision])
+
+  const selectedItems = canLoad && dataset?.category === category && dataset?.moduleKey === moduleKey && dataset?.offset === offset ? dataset.items : null
+  const initialLoading = loading && selectedItems === null
+  const currentNames = { ...(dataset?.names || {}), ...(detail?.names || {}) }
   const showMail = moduleKey === 'mail' && Array.isArray(selectedItems)
   const canPage = Array.isArray(selectedItems) && Number.isInteger(dataset?.total)
   const backPage = profile?.pilot?.owned ? 'characters' : 'pilots'
@@ -232,11 +341,16 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
   }
   async function stop() {
     if (!window.confirm('Остановить личную синхронизацию и удалить из рабочей базы снимки, архив и письма? Резервные копии не изменятся. Доступ в CCP отзывается отдельно и может затронуть корпоративный источник.')) return
-    mailRequest.current?.abort(); detailRequest.current?.abort(); setMailBusy(false); setDetailBusy(false)
+    mailRequest.current?.abort(); detailRequest.current?.abort(); dataRequest.current?.controller.abort(); dataRequest.current = null
+    setDataset(null); setMail(null); setDetail(null); setLoading(false); setMailBusy(false); setDetailBusy(false)
     try {
       const result = await api(`/api/me/characters/${id}/personal`, { method: 'DELETE', csrf: session.csrf })
       setDataset(null); setMail(null); setDetail(null); setRevision(v => v + 1); notify(result.message)
-    } catch (err) { notify(err.message, 'error') }
+    } catch (err) { notify(err.message, 'error'); setNameRevision(v => v + 1) }
+  }
+  function closeDetail() {
+    detailRequest.current?.abort()
+    setDetail(null); setDetailBusy(false)
   }
   async function openDetail(item, option) {
     const recordId = String(item[option.id_field])
@@ -280,7 +394,7 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
     mailRequest.current?.abort()
     const controller = new AbortController()
     mailRequest.current = controller
-    setMail(null); setMailBusy(true)
+    setMail(null); setActiveMailId(String(item.mail_id)); setMailBusy(true)
     try {
       const value = await api(`/api/pilots/${id}/mail/${item.mail_id}`, { method: 'POST', csrf: session.csrf, signal: controller.signal,
         onRefusal: () => { if (!controller.signal.aborted) { setMail(null); setDataset(null); setRevision(v => v + 1) } } })
@@ -302,21 +416,26 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
       {profile.pilot.owned && <div className="pilot-actions"><button className="button button-secondary" onClick={() => startAuth('link')} disabled={busy}><ShieldCheck size={15}/> {profile.authorized ? 'Обновить разрешения' : 'Разрешить личные данные'}</button>{profile.authorized && <><button className="button button-secondary" disabled={syncBusy} onClick={refresh}><RefreshCw size={15}/> Проверить обновление</button><button className="text-link danger-link" onClick={stop}>Отключить и удалить личные данные</button></>}</div>}
       {profile.pilot.owned && !profile.authorized && <p className="pilot-helper">В EVE SSO выберите именно этого персонажа. Под кнопкой привязки и на странице входа указан список запрашиваемых разрешений. Отменить согласие можно в CCP.</p>}
       {profile.pilot.owned && profile.authorized && profile.sharing_state && profile.sharing_state !== 'ready' && <div className="inline-notice error-notice"><AlertCircle size={16}/><span>{profile.sharing_state === 'changed' ? 'Корпорация изменилась. Чтобы назначенные роли получили доступ, подтвердите разрешения заново.' : profile.sharing_state === 'stale' ? 'Недавно подтвердить корпорацию не удалось. Доступ по ролям приостановлен до проверки ESI.' : 'При согласии не удалось подтвердить корпорацию. После восстановления ESI подтвердите разрешения заново; доступ по ролям пока закрыт.'}</span></div>}
-      {!profile.categories.length ? <div className="pilot-empty"><LockKeyhole size={22}/><strong>Личные разделы недоступны</strong><p>Пилот должен сам предоставить согласие, а вашей роли нужно отдельное право на категорию. При изменении корпорации доступ может потребовать нового согласия.</p></div> : <div className="pilot-data-layout">
+      {!profile.categories.length ? <div className="pilot-empty"><LockKeyhole size={22}/><strong>Личные разделы недоступны</strong><p>Пилот должен сам предоставить согласие, а вашей роли нужно отдельное право на категорию. При изменении корпорации доступ может потребовать нового согласия.</p></div> : <NamesProvider names={currentNames}><div className="pilot-data-layout">
         <aside className="pilot-category-nav"><div className="pilot-nav-title">РАЗДЕЛЫ ПИЛОТА</div>{profile.categories.map(item => <button key={item.id} className={category === item.id ? 'active' : ''} onClick={() => { if (category !== item.id) { setCategory(item.id); setDataset(null); setMail(null) } }}><span>{item.label}</span><ChevronRight size={14}/></button>)}</aside>
         <section className="panel pilot-content"><div className="pilot-panel-top"><div><span className="eyebrow">ЛИЧНЫЕ ДАННЫЕ / {category.replace('pilot_', '').toUpperCase()}</span><h2>{selectedCategory?.label}</h2><p>Снимки ESI · только чтение</p></div><Database size={21}/></div>
           <div className="pilot-module-tabs">{selectedCategory?.modules.map(item => <button key={item.key} className={moduleKey === item.key ? 'active' : ''} onClick={() => { if (moduleKey !== item.key) { setDataset(null); setMail(null); setOffset(0); setModuleKey(item.key) } }}>{item.label}</button>)}</div>
           {selected && <><StateLine module={selected}/>{selected.note && <p className="pilot-note">{selected.note}</p>}
-            {loading && <div className="pilot-empty"><RefreshCw className="spin" size={19}/><span>Загружаем сохранённые сведения…</span></div>}
-            {dataError && <div className="pilot-empty"><AlertCircle size={20}/><strong>Раздел недоступен</strong><p>{dataError}</p></div>}
-            {!loading && !dataError && !canLoad && <div className="pilot-empty"><LockKeyhole size={21}/><strong>{statusText[selected.status] || 'Данные ещё не получены'}</strong><p>{selected.status === 'waiting' ? 'Фоновая загрузка выполняется постепенно и соблюдает кеш ESI.' : 'Данные не отображаются без действующего разрешения и согласия.'}</p></div>}
-            {!loading && !dataError && canLoad && selectedItems === null && <div className="pilot-empty"><Database size={21}/><strong>Данные ещё не получены</strong><p>Проверьте состояние синхронизации выше.</p></div>}
-            {!loading && selectedItems !== null && moduleKey === 'wallet' && <div className="pilot-balance"><Wallet size={20}/><span>ЛИЧНЫЙ БАЛАНС</span><strong>{formatAmount(selectedItems)}</strong><small>По последней полученной выборке ESI</small></div>}
-            {!loading && showMail && <div className="pilot-mail-layout"><div>{selectedItems.length ? selectedItems.map(item => <button key={item.mail_id} className="pilot-mail-row" onClick={() => openMail(item)} disabled={mailBusy}><span className="pilot-mail-icon"><Mail size={16}/></span><span><strong>{item.subject || 'Без темы'}</strong><small>От #{item.from || '—'} · {shortDate(item.timestamp)}</small></span><ChevronRight size={15}/></button>) : <div className="pilot-empty"><Mail size={21}/><strong>Писем в выборке нет</strong></div>}</div><div className="pilot-mail-view">{mailBusy ? <span>Загружаем письмо…</span> : mail ? <><strong>{mail.subject || 'Без темы'}</strong><p>{mail.body || 'Нет текста'}</p><details className="mail-source"><summary>Сведения о письме и получателях</summary><Value value={{ ...mail.header, ...mail.metadata }}/></details>{mail.body_source && <details className="mail-source"><summary>Исходный текст EVE (без выполнения HTML)</summary><pre>{mail.body_source}</pre></details>}{mail.truncated && <small>Текст письма сокращён.</small>}</> : <span>Выберите письмо, чтобы прочитать его. Открытие не отмечает письмо прочитанным в игре.</span>}</div></div>}
-            {!loading && moduleKey !== 'wallet' && !showMail && selectedItems !== null && (Array.isArray(selectedItems) ? selectedItems.length ? <RecordList items={selectedItems} details={selected.details || []} onOpen={openDetail} onVersions={openVersions} detail={detail} detailBusy={detailBusy}/> : <div className="pilot-empty"><Boxes size={21}/><strong>В этой выборке записей нет</strong></div> : <DataObject value={selectedItems} details={selected.details || []} onOpen={openDetail} onVersions={openVersions} detail={detail} detailBusy={detailBusy}/>)}
+            {initialLoading && <div className="pilot-empty"><RefreshCw className="spin" size={19}/><span>Загружаем сохранённые сведения…</span></div>}
+            {dataError && (selectedItems === null ? <div className="pilot-empty"><AlertCircle size={20}/><strong>Раздел недоступен</strong><p>{dataError}</p></div> : <p className="pilot-refresh-warning" role="status">Не удалось обновить экран: {dataError}. Показан последний полученный снимок.</p>)}
+            {!initialLoading && !dataError && !canLoad && <div className="pilot-empty"><LockKeyhole size={21}/><strong>{statusText[selected.status] || 'Данные ещё не получены'}</strong><p>{selected.status === 'waiting' ? 'Фоновая загрузка выполняется постепенно и соблюдает кеш ESI.' : 'Данные не отображаются без действующего разрешения и согласия.'}</p></div>}
+            {!initialLoading && !dataError && canLoad && selectedItems === null && <div className="pilot-empty"><Database size={21}/><strong>Данные ещё не получены</strong><p>Проверьте состояние синхронизации выше.</p></div>}
+            {selectedItems !== null && moduleKey === 'wallet' && <div className="pilot-balance"><Wallet size={20}/><span>ЛИЧНЫЙ БАЛАНС</span><strong>{formatAmount(selectedItems)}</strong><small>По последней полученной выборке ESI</small></div>}
+            {showMail && <div className="pilot-mail-list">{selectedItems.length ? selectedItems.map(item => <details className="pilot-mail-entry" name="pilot-mail" key={item.mail_id} onToggle={event => {
+              if (event.currentTarget.open && !(mail?.header?.mail_id === item.mail_id && !mailBusy)) openMail(item)
+            }}><summary className="pilot-mail-row"><span className="pilot-mail-icon"><Mail size={17}/></span><span><strong>{item.subject || 'Без темы'}</strong><small>От {resolvedName('from', item.from, currentNames) || `#${item.from || '—'}`} · {shortDate(item.timestamp)}</small></span><ChevronDown size={16}/></summary>
+              <div className="pilot-mail-view">{mailBusy && activeMailId === String(item.mail_id) ? <span>Загружаем письмо…</span> : mail && String(mail.header?.mail_id) === String(item.mail_id) ? <><strong>{mail.subject || 'Без темы'}</strong><p>{mail.body || 'Нет текста'}</p><details className="mail-source"><summary>Сведения о письме и получателях</summary><Value value={{ ...mail.header, ...mail.metadata }}/></details>{mail.body_source && <details className="mail-source"><summary>Исходный текст EVE (без выполнения HTML)</summary><pre>{mail.body_source}</pre></details>}{mail.truncated && <small>Текст письма сокращён.</small>}</> : <span>Откройте письмо для чтения. Это не отмечает его прочитанным в игре.</span>}</div>
+            </details>) : <div className="pilot-empty"><Mail size={21}/><strong>Писем в выборке нет</strong></div>}</div>}
+
+            {moduleKey !== 'wallet' && !showMail && selectedItems !== null && (Array.isArray(selectedItems) ? selectedItems.length ? <RecordList items={selectedItems} details={selected.details || []} onOpen={openDetail} onClose={closeDetail} onVersions={openVersions} detail={detail} detailBusy={detailBusy}/> : <div className="pilot-empty"><Boxes size={21}/><strong>В этой выборке записей нет</strong></div> : <DataObject value={selectedItems} details={selected.details || []} onOpen={openDetail} onClose={closeDetail} onVersions={openVersions} detail={detail} detailBusy={detailBusy}/>)}
             {canPage && <div className="pilot-pagination"><button className="button button-secondary" disabled={offset === 0} onClick={() => setOffset(v => Math.max(0, v - 50))}>Назад</button><span>{dataset.total ? `${offset + 1}–${Math.min(offset + 50, dataset.total)} из ${dataset.total}` : '0 записей'}{!dataset.complete ? ' · выборка неполная' : ''}</span><button className="button button-secondary" disabled={offset + 50 >= dataset.total} onClick={() => setOffset(v => v + 50)}>Дальше</button></div>}
           </>}
-        </section></div>}
+        </section></div></NamesProvider>}
     </>}
     <div className="subtle-footnote"><Clock3 size={13}/><span>Снимки обновляются в фоне. Доступная история и полнота зависят от ESI; отзыв в CCP может обнаружиться не сразу.</span></div>
   </div>

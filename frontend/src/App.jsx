@@ -5,7 +5,8 @@ import { snapshotCount, structureCounts } from './structureCounts'
 import { MODULE_PERMISSIONS, initialWorkspace, isTemporaryReadError, reconcileWorkspace, restrictWorkspace, revokeWorkspace } from './workspaceData'
 import { pilotHash, pilotIdFromHash } from './pilotRoutes'
 import { rosterMatches } from './rosterSearch'
-import PilotPage, { RecordList } from './PilotPage'
+import PilotPage, { NamesProvider, RecordList, Value } from './PilotPage'
+import { readableType, resolvedName } from './recordPresentation'
 import RosterDiagnostics from './RosterDiagnostics'
 import CorporateExtraPage from './CorporateExtraPage'
 import {
@@ -274,19 +275,19 @@ function ContractDetails({ corpId, contractId, type, csrf }) {
     {loading && <p className="pilot-note"><LoaderCircle className="spin" size={15}/> Загружаем подробности…</p>}
     {error && <p className="pilot-note" role="alert">{error}</p>}
     {!loading && result && <><p className="pilot-note">{result.status === 'ok' ? 'Получено' : 'Последняя копия'}: {date(result.last_success)}{result.last_error ? ` · ${result.last_error}` : ''}</p>
-      {result.items === null ? <p className="pilot-note">Подробности недоступны.</p> : result.items.length ? <RecordList items={result.items}/> : <p className="pilot-note">В выборке записей нет.</p>}
+      {result.items === null ? <p className="pilot-note">Подробности недоступны.</p> : result.items.length ? <NamesProvider names={result.names}><RecordList items={result.items}/></NamesProvider> : <p className="pilot-note">В выборке записей нет.</p>}
       {Number.isInteger(result.total) && result.total > 50 && <div className="pilot-pagination"><button type="button" className="button button-secondary" disabled={offset === 0} onClick={() => load(kind, Math.max(0, offset - 50))}>Назад</button><span>{offset + 1}–{Math.min(offset + 50, result.total)} из {result.total}</span><button type="button" className="button button-secondary" disabled={offset + 50 >= result.total} onClick={() => load(kind, offset + 50)}>Дальше</button></div>}
     </>}
   </div>
 }
-function ContractRow({ item, corpId, csrf }) {
+function ContractRow({ item, corpId, csrf, names = {} }) {
   const [open, setOpen] = useState(false)
   const value = item.price ?? item.reward
   const title = item.title || `Контракт #${item.contract_id}`
   const fields = [
     ['ID контракта', `#${item.contract_id}`], ['Тип', TYPE_LABELS[item.type] || item.type],
-    ['Статус', statusLabel(item.status)], ['Издатель', item.issuer_name || (item.issuer_id ? `#${item.issuer_id}` : null)],
-    ['Назначен', item.assignee_id ? `#${item.assignee_id}` : null], ['Принят', item.acceptor_id ? `#${item.acceptor_id}` : null],
+    ['Статус', statusLabel(item.status)], ['Издатель', item.issuer_name || resolvedName('issuer_id', item.issuer_id, names) || (item.issuer_id ? `#${item.issuer_id}` : null)],
+    ['Назначен', resolvedName('assignee_id', item.assignee_id, names) || (item.assignee_id ? `#${item.assignee_id}` : null)], ['Принят', resolvedName('acceptor_id', item.acceptor_id, names) || (item.acceptor_id ? `#${item.acceptor_id}` : null)],
     ['Создан', item.date_issued ? date(item.date_issued) : null], ['Истекает', item.date_expired ? date(item.date_expired) : null],
     ['Срок выполнения', item.days_to_complete != null ? `${item.days_to_complete} дн.` : null],
     ['Цена', item.price != null ? `${isk(item.price)} ISK` : null], ['Награда', item.reward != null ? `${isk(item.reward)} ISK` : null],
@@ -306,7 +307,7 @@ function EventRow({ event }) {
   return <div className="event-row"><span className="event-icon"><Icon size={14}/></span><span className="event-copy"><strong>{event.description}</strong><small>{MODULE_NAMES[event.module] || event.module} · {relative(event.created_at)}</small></span><span className="event-time">{date(event.created_at)}</span></div>
 }
 
-function Overview({ corp, overview, datasets, events, navigate, openPilot, csrf }) {
+function Overview({ corp, overview, datasets, events, navigate, openPilot, csrf, refreshing }) {
   if (!overview) return <div className="loading-panel"><LoaderCircle className="spin" size={22}/> Загружаем данные корпорации…</div>
   const states = Object.fromEntries(overview.states.map(s => [s.module, s]))
   const has = p => corp.permissions.includes(p)
@@ -332,11 +333,11 @@ function Overview({ corp, overview, datasets, events, navigate, openPilot, csrf 
     <div className="block-heading"><div><span className="eyebrow">ВАША КОРПОРАЦИЯ</span><h2>Сводка</h2></div><div className="heading-note"><span className="status-dot"/> По данным ESI</div></div>
     <div className="metrics-grid">{metrics.map((m, i) => <MetricCard key={m.to} {...m} index={i + 1} onClick={() => navigate(m.to)}/>)}</div>
     <div className="dashboard-grid"><div className="dashboard-left">
-      {has('members') && <section className="panel"><PanelHead icon={Users} title="Состав корпорации" subtitle="Участники по данным ESI" action="Весь состав" onAction={() => navigate('members')}/><DataState state={states.members} sourceName={getSourceName(overview, states.members)} compact/>{sortedMembers.length ? <><div className="table-labels members-labels"><span>ПИЛОТ</span><span>CHARACTER ID</span><span>НА САЙТЕ</span><span/></div>{sortedMembers.slice(0, 5).map((m, i) => <MemberRow item={m} index={i} key={m.id} openPilot={openPilot}/>)}</> : <Empty title={known('members') ? 'В списке нет участников' : 'Состав ещё не загружен'} description="Подключённые к сайту персонажи и полный состав — разные списки."/>}</section>}
-      {has('contracts') && <section className="panel"><PanelHead icon={FileText} title="Корпоративные контракты" subtitle="Последние доступные записи" action="Все контракты" onAction={() => navigate('contracts')}/><DataState state={states.contracts} sourceName={getSourceName(overview, states.contracts)} compact/>{sortedContracts.length ? <div>{sortedContracts.slice(0, 4).map(c => <ContractRow item={c} key={c.contract_id} corpId={corp.id} csrf={csrf}/>)}</div> : <Empty title={known('contracts') ? 'Контрактов не найдено' : 'Контракты ещё не загружены'} description="Личные контракты в этом разделе не отображаются."/>}</section>}
+      {has('members') && <section className="panel"><PanelHead icon={Users} title="Состав корпорации" subtitle="Участники по данным ESI" action="Весь состав" onAction={() => navigate('members')}/><DataState state={states.members} sourceName={getSourceName(overview, states.members)} compact/>{sortedMembers.length ? <><div className="table-labels members-labels"><span>ПИЛОТ</span><span>CHARACTER ID</span><span>НА САЙТЕ</span><span/></div>{sortedMembers.slice(0, 5).map((m, i) => <MemberRow item={m} index={i} key={m.id} openPilot={openPilot}/>)}</> : <Empty title={!datasets.members ? (refreshing ? 'Загружаем состав…' : 'Состав недоступен') : known('members') ? 'В списке нет участников' : 'Состав ещё не загружен'} description="Подключённые к сайту персонажи и полный состав — разные списки."/>}</section>}
+      {has('contracts') && <section className="panel"><PanelHead icon={FileText} title="Корпоративные контракты" subtitle="Последние доступные записи" action="Все контракты" onAction={() => navigate('contracts')}/><DataState state={states.contracts} sourceName={getSourceName(overview, states.contracts)} compact/>{sortedContracts.length ? <div>{sortedContracts.slice(0, 4).map(c => <ContractRow item={c} key={c.contract_id} corpId={corp.id} csrf={csrf} names={datasets.contracts?.names}/>)}</div> : <Empty title={!datasets.contracts ? (refreshing ? 'Загружаем контракты…' : 'Контракты недоступны') : known('contracts') ? 'Контрактов не найдено' : 'Контракты ещё не загружены'} description="Личные контракты в этом разделе не отображаются."/>}</section>}
     </div><div className="dashboard-right">
       {has('structures') && <section className="panel"><PanelHead icon={Boxes} title="Структуры" subtitle="Цитадели и POS" action="Подробнее" onAction={() => navigate('structures')}/><DataState label="Upwell" state={states.citadels} sourceName={getSourceName(overview, states.citadels)} compact/><DataState label="POS" state={states.pos} sourceName={getSourceName(overview, states.pos)} compact/><div className="structure-overview">{[...citadels.map(item => ({ item, isPos: false })), ...pos.map(item => ({ item, isPos: true }))].slice(0, 3).map(({ item, isPos }) => <StructureItem item={item} isPos={isPos} key={item.structure_id || item.starbase_id}/>)}{!citadels.length && !pos.length && <Empty title={structuresKnown && upwellCount === 0 && posCount === 0 ? 'В последнем снимке структур нет' : 'Данные о структурах не полностью загружены'} description="Состояние последней синхронизации показано выше."/>}</div><div className="panel-bottom-line"><span>UPWELL / POS</span><span>{number(upwellCount)} / {number(posCount)}</span></div></section>}
-      <section className="panel"><PanelHead icon={Activity} title="Лента событий" subtitle="Изменения в корпорации" action="Все" onAction={() => navigate('events')}/>{events === null ? <Empty title="Лента событий недоступна" description="Не удалось загрузить события с сервера сайта."/> : events.length ? events.slice(0, 4).map(e => <EventRow key={e.id} event={e}/>) : <Empty title="Новых событий нет" description="События появятся после обнаружения изменений."/>}<div className="event-note"><span className="status-dot"/> Уведомления зависят от интервалов ESI</div></section>
+      <section className="panel"><PanelHead icon={Activity} title="Лента событий" subtitle="Изменения в корпорации" action="Все" onAction={() => navigate('events')}/>{events === null ? <Empty title={refreshing ? 'Загружаем события…' : 'Лента событий недоступна'} description={refreshing ? '' : 'Не удалось загрузить события с сервера сайта.'}/> : events.length ? events.slice(0, 4).map(e => <EventRow key={e.id} event={e}/>) : <Empty title="Новых событий нет" description="События появятся после обнаружения изменений."/>}<div className="event-note"><span className="status-dot"/> Уведомления зависят от интервалов ESI</div></section>
     </div></div>
   </>
 }
@@ -368,7 +369,7 @@ function Contracts({ data, overview, corpId, csrf }) {
   const snapshotCount = data?.state?.last_snapshot_count
   const archivedCount = all.filter(c => c._archived).length
   const items = useMemo(() => [...all].filter(c => `${c.contract_id} ${c.title || ''} ${c.issuer_name || ''} ${c.issuer_id || ''} ${c.assignee_id || ''} ${c.acceptor_id || ''}`.toLowerCase().includes(query.toLowerCase().trim()) && (type === 'all' || c.type === type) && (filter === 'all' || (filter === 'active' ? ACTIVE_CONTRACTS.has(c.status) && !c._archived : filter === 'archive' ? c._archived : c.status === filter))).sort((a, b) => (b.date_issued || '').localeCompare(a.date_issued || '')), [all, query, filter, type])
-  return <><SectionHead eyebrow="КОРПОРАТИВНЫЕ ДАННЫЕ / 02" title="Контракты" subtitle="Контракты корпорации; личные контракты здесь не смешиваются."/><div className="inline-notice"><CircleHelp size={17}/><span>ESI обычно возвращает контракты за последние 30 дней и находящиеся в работе. Более старые записи сохраняются только после их загрузки.</span></div><section className="panel page-panel"><PanelHead icon={FileText} title="Корпоративные контракты" subtitle="Просмотр без изменения в игре"/><DataState state={data?.state} sourceName={getSourceName(overview, data?.state)}/>{data?.state?.last_success && <p className="snapshot-note">{Number.isInteger(snapshotCount) ? <>Последняя принятая выборка ESI: <strong>{number(snapshotCount)}</strong></> : 'Количество в последней выборке пока неизвестно; появится после следующей успешной синхронизации.'} <span>· Сохранено на сайте: <strong>{number(all.length)}</strong>, из них в архиве: <strong>{number(archivedCount)}</strong></span></p>}<div className="filters"><label className="search-field"><Search size={16}/><span className="sr-only">Поиск контракта</span><input placeholder="Название, ID или издатель" value={query} onChange={e => { setQuery(e.target.value); setVisible(30) }}/></label><label className="select-field"><SlidersHorizontal size={15}/><span className="sr-only">Фильтр контрактов</span><select value={filter} onChange={e => { setFilter(e.target.value); setVisible(30) }}><option value="all">Все контракты</option><option value="active">Активные</option><option value="outstanding">Открытые</option><option value="in_progress">В работе</option><option value="archive">Архив</option></select><ChevronDown size={14}/></label><label className="select-field"><span className="sr-only">Тип контракта</span><select value={type} onChange={e => { setType(e.target.value); setVisible(30) }}><option value="all">Все типы</option><option value="courier">Доставка</option><option value="item_exchange">Обмен</option><option value="auction">Аукцион</option><option value="loan">Заём</option></select><ChevronDown size={14}/></label><span className="filter-count">Найдено: {items.length}</span></div>{items.length ? <><div className="table-labels contracts-labels"><span>КОНТРАКТ</span><span>СУММА</span><span>СТАТУС</span><span>ИСТЕКАЕТ</span></div>{items.slice(0, visible).map(c => <ContractRow key={c.contract_id} item={c} corpId={corpId} csrf={csrf}/>)}{visible < items.length && <button className="show-more" onClick={() => setVisible(v => v + 30)}>Показать ещё <ChevronDown size={15}/></button>}</> : <Empty icon={FileText} title={all.length ? 'Ничего не найдено' : 'Нет сохранённых контрактов'} description={all.length ? 'Попробуйте изменить фильтры.' : data?.state?.last_success ? 'Проверьте, что контракт относится к корпорации и доступен через ESI. Старые записи сохраняются, только если были загружены раньше.' : 'Подключите источник ESI или дождитесь синхронизации.'}/>}</section></>
+  return <><SectionHead eyebrow="КОРПОРАТИВНЫЕ ДАННЫЕ / 02" title="Контракты" subtitle="Контракты корпорации; личные контракты здесь не смешиваются."/><div className="inline-notice"><CircleHelp size={17}/><span>ESI обычно возвращает контракты за последние 30 дней и находящиеся в работе. Более старые записи сохраняются только после их загрузки.</span></div><section className="panel page-panel"><PanelHead icon={FileText} title="Корпоративные контракты" subtitle="Просмотр без изменения в игре"/><DataState state={data?.state} sourceName={getSourceName(overview, data?.state)}/>{data?.state?.last_success && <p className="snapshot-note">{Number.isInteger(snapshotCount) ? <>Последняя принятая выборка ESI: <strong>{number(snapshotCount)}</strong></> : 'Количество в последней выборке пока неизвестно; появится после следующей успешной синхронизации.'} <span>· Сохранено на сайте: <strong>{number(all.length)}</strong>, из них в архиве: <strong>{number(archivedCount)}</strong></span></p>}<div className="filters"><label className="search-field"><Search size={16}/><span className="sr-only">Поиск контракта</span><input placeholder="Название, ID или издатель" value={query} onChange={e => { setQuery(e.target.value); setVisible(30) }}/></label><label className="select-field"><SlidersHorizontal size={15}/><span className="sr-only">Фильтр контрактов</span><select value={filter} onChange={e => { setFilter(e.target.value); setVisible(30) }}><option value="all">Все контракты</option><option value="active">Активные</option><option value="outstanding">Открытые</option><option value="in_progress">В работе</option><option value="archive">Архив</option></select><ChevronDown size={14}/></label><label className="select-field"><span className="sr-only">Тип контракта</span><select value={type} onChange={e => { setType(e.target.value); setVisible(30) }}><option value="all">Все типы</option><option value="courier">Доставка</option><option value="item_exchange">Обмен</option><option value="auction">Аукцион</option><option value="loan">Заём</option></select><ChevronDown size={14}/></label><span className="filter-count">Найдено: {items.length}</span></div>{items.length ? <><div className="table-labels contracts-labels"><span>КОНТРАКТ</span><span>СУММА</span><span>СТАТУС</span><span>ИСТЕКАЕТ</span></div>{items.slice(0, visible).map(c => <ContractRow key={c.contract_id} item={c} corpId={corpId} csrf={csrf} names={data?.names}/>)}{visible < items.length && <button className="show-more" onClick={() => setVisible(v => v + 30)}>Показать ещё <ChevronDown size={15}/></button>}</> : <Empty icon={FileText} title={all.length ? 'Ничего не найдено' : 'Нет сохранённых контрактов'} description={all.length ? 'Попробуйте изменить фильтры.' : data?.state?.last_success ? 'Проверьте, что контракт относится к корпорации и доступен через ESI. Старые записи сохраняются, только если были загружены раньше.' : 'Подключите источник ESI или дождитесь синхронизации.'}/>}</section></>
 }
 
 function Structures({ datasets, overview }) {
@@ -380,7 +381,7 @@ function Structures({ datasets, overview }) {
   return <><SectionHead eyebrow="КОРПОРАТИВНЫЕ ДАННЫЕ / 03" title="Структуры" subtitle="Корпоративные Upwell-структуры и POS в одном разделе."/><div className="inline-notice"><CircleHelp size={17}/><span>Для Upwell отображается срок работы топлива, если он доступен через ESI. Это не количество блоков. Skyhooks и Sovereignty Hubs доступны отдельно в расширенных разделах при включении и наличии прав.</span></div><section className="panel page-panel"><PanelHead icon={Boxes} title="Инфраструктура" subtitle="Только просмотр · управление в игре недоступно"/><div className="two-states"><DataState label="Upwell" state={states[0]} sourceName={getSourceName(overview, states[0])}/><DataState label="POS" state={states[1]} sourceName={getSourceName(overview, states[1])}/></div><div className="tabs"><button className={filter === 'all' ? 'active' : ''} onClick={() => setFilter('all')}>Все <span>{number(counts.total)}</span></button><button className={filter === 'citadels' ? 'active' : ''} onClick={() => setFilter('citadels')}>Upwell <span>{number(counts.upwell)}</span></button><button className={filter === 'pos' ? 'active' : ''} onClick={() => setFilter('pos')}>POS <span>{number(counts.pos)}</span></button></div>{(filter === 'all' || filter === 'citadels') && (cit.length ? <div className="structure-list"><div className="list-heading">ЦИТАДЕЛИ И UPWELL</div>{cit.map(item => <StructureItem item={item} key={item.structure_id}/>)}</div> : <Empty icon={Boxes} title={counts.upwell === 0 ? 'В последнем снимке Upwell не найдено' : 'Данные Upwell ещё не загружены'} description={counts.upwell === 0 ? 'Это результат последней успешной загрузки; он мог устареть.' : 'Полный снимок ESI ещё не получен или недоступен. Проверьте состояние выше.'}/>)}{(filter === 'all' || filter === 'pos') && (pos.length ? <div className="structure-list"><div className="list-heading">ЗВЁЗДНЫЕ БАЗЫ · POS</div>{pos.map(item => <StructureItem item={item} isPos key={item.starbase_id}/>)}</div> : <Empty icon={Radio} title={counts.pos === 0 ? 'В последнем снимке POS не найдено' : 'Данные POS ещё не загружены'} description={counts.pos === 0 ? 'Это результат последней успешной загрузки; он мог устареть.' : 'Полный снимок ESI ещё не получен или недоступен. Проверьте состояние выше.'}/>)}</section></>
 }
 
-function Finance({ datasets, overview }) {
+function Finance({ datasets, overview, refreshing }) {
   const [tab, setTab] = useState('wallets')
   const [division, setDivision] = useState('all')
   const [fromDate, setFromDate] = useState('')
@@ -399,7 +400,7 @@ function Finance({ datasets, overview }) {
   const income = amounts.filter(x => x > 0).reduce((sum, x) => sum + x, 0)
   const expense = amounts.filter(x => x < 0).reduce((sum, x) => sum - x, 0)
   const resetVisible = setter => e => { setter(e.target.value); setVisible(30) }
-  return <><SectionHead eyebrow="КОРПОРАТИВНЫЕ ДАННЫЕ / 04" title="Финансы" subtitle="Балансы, журнал кошелька и рыночные сделки корпорации."/><div className="inline-notice"><CircleHelp size={17}/><span>Журнал и рыночные сделки — разные представления операций; их нельзя складывать. История ESI ограничена, старые данные накапливаются при работе сервиса.</span></div><section className="panel page-panel"><PanelHead icon={Wallet} title="Корпоративные финансы" subtitle="Только для чтения · ISK"/><div className="tabs">{[['wallets','Кошельки'], ['journal','Журнал'], ['transactions','Сделки']].map(([id, label]) => <button key={id} className={tab === id ? 'active' : ''} onClick={() => { setTab(id); setVisible(30) }}>{label}</button>)}</div><DataState state={data?.state} sourceName={getSourceName(overview, data?.state)}/><div className="filters"><label className="select-field"><SlidersHorizontal size={15}/><span className="sr-only">Подразделение кошелька</span><select value={division} onChange={resetVisible(setDivision)}><option value="all">Все подразделения</option>{[1,2,3,4,5,6,7].map(i => <option value={i} key={i}>Подразделение {i}</option>)}</select><ChevronDown size={14}/></label>{tab !== 'wallets' && <><label className="date-filter">С <input aria-label="С даты UTC" type="date" value={fromDate} onChange={resetVisible(setFromDate)}/></label><label className="date-filter">По <input aria-label="По дату UTC" type="date" value={toDate} onChange={resetVisible(setToDate)}/></label></>}{tab === 'journal' && <label className="select-field"><span className="sr-only">Тип операции</span><select value={direction} onChange={resetVisible(setDirection)}><option value="all">Все операции</option><option value="income">Поступления</option><option value="expense">Расходы</option></select><ChevronDown size={14}/></label>}<span className="filter-count">Записей: {items.length}</span></div>{tab === 'journal' && <div className="journal-summary"><div><span>ПОСТУПЛЕНИЯ</span><strong>{amounts.length ? `+${isk(income, true)} ISK` : '—'}</strong></div><div><span>РАСХОДЫ</span><strong>{amounts.length ? `−${isk(expense, true)} ISK` : '—'}</strong></div><p>По отфильтрованным загруженным записям журнала; история может быть неполной. Включая внутренние переводы.</p></div>}{items.length ? <>{tab === 'wallets' ? <div className="wallet-grid">{items.map(w => <div className="wallet-card" key={w.division}><IconBox icon={Wallet} color="green"/><div><span>ПОДРАЗДЕЛЕНИЕ {w.division}</span><strong>{isk(w.balance)} <small>ISK</small></strong></div></div>)}</div> : items.slice(0, visible).map(item => <div className="finance-row" key={`${item.division}-${item.id || item.transaction_id}`}><span className={`finance-icon ${(item.amount ?? (item.is_buy ? -1 : 1)) < 0 ? 'negative' : 'positive'}`}>{(item.amount ?? (item.is_buy ? -1 : 1)) < 0 ? <ArrowUpRight size={16}/> : <ArrowDownLeft size={16}/>}</span><span className="finance-copy"><strong>{tab === 'journal' ? item.description || item.ref_type?.replaceAll('_',' ') || 'Операция' : `${item.is_buy ? 'Покупка' : 'Продажа'} · ${item.type_name || `Тип #${item.type_id}`}`}</strong><small>Подразделение {item.division} · {date(item.date)}</small></span><span className="finance-amount">{tab === 'journal' ? (item.amount === undefined ? '—' : `${item.amount > 0 ? '+' : ''}${isk(item.amount)} ISK`) : `${number(item.quantity)} × ${isk(item.unit_price)} ISK`}</span></div>)}{visible < items.length && tab !== 'wallets' && <button className="show-more" onClick={() => setVisible(v => v + 30)}>Показать ещё <ChevronDown size={15}/></button>}</> : <Empty icon={Wallet} title="Нет данных для отображения" description="Проверьте разрешения источника, фильтры и состояние синхронизации."/>}</section></>
+  return <><SectionHead eyebrow="КОРПОРАТИВНЫЕ ДАННЫЕ / 04" title="Финансы" subtitle="Балансы, журнал кошелька и рыночные сделки корпорации."/><div className="inline-notice"><CircleHelp size={17}/><span>Журнал и рыночные сделки — разные представления операций; их нельзя складывать. История ESI ограничена, старые данные накапливаются при работе сервиса.</span></div><section className="panel page-panel"><PanelHead icon={Wallet} title="Корпоративные финансы" subtitle="Только для чтения · ISK"/><div className="tabs">{[['wallets','Кошельки'], ['journal','Журнал'], ['transactions','Сделки']].map(([id, label]) => <button key={id} className={tab === id ? 'active' : ''} onClick={() => { setTab(id); setVisible(30) }}>{label}</button>)}</div><DataState state={data?.state} sourceName={getSourceName(overview, data?.state)}/><div className="filters"><label className="select-field"><SlidersHorizontal size={15}/><span className="sr-only">Подразделение кошелька</span><select value={division} onChange={resetVisible(setDivision)}><option value="all">Все подразделения</option>{[1,2,3,4,5,6,7].map(i => <option value={i} key={i}>Подразделение {i}</option>)}</select><ChevronDown size={14}/></label>{tab !== 'wallets' && <><label className="date-filter">С <input aria-label="С даты UTC" type="date" value={fromDate} onChange={resetVisible(setFromDate)}/></label><label className="date-filter">По <input aria-label="По дату UTC" type="date" value={toDate} onChange={resetVisible(setToDate)}/></label></>}{tab === 'journal' && <label className="select-field"><span className="sr-only">Тип операции</span><select value={direction} onChange={resetVisible(setDirection)}><option value="all">Все операции</option><option value="income">Поступления</option><option value="expense">Расходы</option></select><ChevronDown size={14}/></label>}<span className="filter-count">Записей: {data ? items.length : '—'}</span></div>{tab === 'journal' && <div className="journal-summary"><div><span>ПОСТУПЛЕНИЯ</span><strong>{amounts.length ? `+${isk(income, true)} ISK` : '—'}</strong></div><div><span>РАСХОДЫ</span><strong>{amounts.length ? `−${isk(expense, true)} ISK` : '—'}</strong></div><p>По отфильтрованным загруженным записям журнала; история может быть неполной. Включая внутренние переводы.</p></div>}{!data && refreshing ? <div className="loading-panel"><LoaderCircle className="spin" size={20}/> Загружаем сохранённые данные…</div> : items.length ? <>{tab === 'wallets' ? <div className="wallet-grid">{items.map(w => <div className="wallet-card" key={w.division}><IconBox icon={Wallet} color="green"/><div><span>ПОДРАЗДЕЛЕНИЕ {w.division}</span><strong>{isk(w.balance)} <small>ISK</small></strong></div></div>)}</div> : <NamesProvider names={data?.names}>{items.slice(0, visible).map(item => <details className="finance-entry" key={`${item.division}-${item.id || item.transaction_id}`}><summary className="finance-row"><span className={`finance-icon ${(item.amount ?? (item.is_buy ? -1 : 1)) < 0 ? 'negative' : 'positive'}`}>{(item.amount ?? (item.is_buy ? -1 : 1)) < 0 ? <ArrowUpRight size={16}/> : <ArrowDownLeft size={16}/>}</span><span className="finance-copy"><strong>{tab === 'journal' ? (item.description?.trim() && item.description.trim() !== '-' ? item.description : readableType(item.ref_type) || 'Операция') : `${item.is_buy ? 'Покупка' : 'Продажа'} · ${item.type_name || resolvedName('type_id', item.type_id, data?.names) || `Тип #${item.type_id}`}`}</strong><small>Подразделение {item.division} · {date(item.date)}</small></span><span className="finance-amount">{tab === 'journal' ? (item.amount === undefined ? '—' : `${item.amount > 0 ? '+' : ''}${isk(item.amount)} ISK`) : `${number(item.quantity)} × ${isk(item.unit_price)} ISK`}</span><ChevronDown className="finance-chevron" size={16}/></summary><div className="finance-detail"><Value value={item}/></div></details>)}</NamesProvider>}{visible < items.length && tab !== 'wallets' && <button className="show-more" onClick={() => setVisible(v => v + 30)}>Показать ещё <ChevronDown size={15}/></button>}</> : <Empty icon={Wallet} title="Нет данных для отображения" description="Проверьте разрешения источника, фильтры и состояние синхронизации."/>}</section></>
 }
 
 function Events({ events }) {
@@ -532,8 +533,12 @@ function Integrations({ session, notify }) {
 function CorpWorkspace({ corp, session, view, navigate, openPilot, notify, openSource, refreshSession, startAuth, allCorps, screenRevision, onCorporateDenied, busy }) {
   const [workspace, setWorkspace] = useState(initialWorkspace)
   const [refreshing, setRefreshing] = useState(false)
+  const refreshingRef = useRef(false)
+  refreshingRef.current = refreshing
   const [revision, setRevision] = useState(0)
   const [syncing, setSyncing] = useState(false)
+  const [nameRefreshTick, setNameRefreshTick] = useState(0)
+  const nameRefreshAttempts = useRef(0)
   const permittedModules = Object.keys(MODULE_NAMES).filter(m => corp.permissions.includes(MODULE_PERMISSIONS[m]))
   // Restrict synchronously on a changed corporation permission, before the next
   // network round-trip or effect has completed.
@@ -548,23 +553,32 @@ function CorpWorkspace({ corp, session, view, navigate, openPilot, notify, openS
       setRefreshing(true)
       const read = async (suffix, permission, valid) => {
         let refusalReported = false
+        let timedOut = false
+        const requestController = new AbortController()
+        const cancel = () => requestController.abort()
+        controller.signal.addEventListener('abort', cancel, { once: true })
+        // A stuck local endpoint must not keep the entire screen in a loading
+        // state forever. This is a temporary read failure, not an ESI retry.
+        const timeout = setTimeout(() => { timedOut = true; cancel() }, 30000)
         const hideRefusedData = () => {
-          if (alive && !controller.signal.aborted) {
+          if (alive && !requestController.signal.aborted) {
             refusalReported = true
             setWorkspace(previous => revokeWorkspace(previous, granted, permission ? [permission] : [], !permission))
           }
         }
         try {
-          const value = await api(`/api/corporations/${corp.id}/${suffix}`, { signal: controller.signal, onRefusal: hideRefusedData })
+          const value = await api(`/api/corporations/${corp.id}/${suffix}`, { signal: requestController.signal, onRefusal: hideRefusedData })
           if (!valid(value)) throw new ApiError('Сервер вернул некорректные данные.', 502)
           if (suffix === 'overview') {
             const removed = granted.filter(p => !value.permissions.includes(p))
-            if (removed.length && alive) {
+            if (removed.length && alive && !requestController.signal.aborted) {
               setWorkspace(previous => revokeWorkspace(previous, granted, removed, removed.length === granted.length))
             }
           }
           return value
-        } catch (err) {
+        } catch (error) {
+          const err = timedOut && !controller.signal.aborted
+            ? new ApiError('Сервер слишком долго отвечает.', 408) : error
           if (alive && !controller.signal.aborted && !isTemporaryReadError(err)) {
             // A 401/403 or another definitive refusal must not leave stale
             // confidential data visible while other requests are still pending.
@@ -572,29 +586,79 @@ function CorpWorkspace({ corp, session, view, navigate, openPilot, notify, openS
             if (!permission && err.status !== 401) onCorporateDenied(corp.id, err.message)
           }
           throw err
+        } finally {
+          clearTimeout(timeout)
+          controller.signal.removeEventListener('abort', cancel)
         }
       }
+      // Commit each local response as it arrives instead of waiting for the
+      // slowest endpoint. Keep the full round to confirm denied groups only
+      // after all of their reads and the overview have succeeded together.
+      const pending = () => ({ status: 'pending' })
+      const results = { overview: pending(), events: pending(),
+        records: Object.fromEntries(permittedModules.map(module => [module, pending()])) }
+      const settle = (key, module, result) => {
+        if (!alive || controller.signal.aborted) return
+        if (module) results.records[module] = result
+        else results[key] = result
+        // React may apply the updater later, after another response arrives.
+        const current = { ...results, records: { ...results.records } }
+        setWorkspace(previous => reconcileWorkspace(previous, granted, current))
+      }
+      const track = (key, module, promise) => promise.then(
+        value => settle(key, module, { status: 'fulfilled', value }),
+        reason => settle(key, module, { status: 'rejected', reason }),
+      )
       // These read only the app's stored snapshots; none starts an ESI sync.
       const requests = [
-        read('overview', null, value => Boolean(value && value.counts && Array.isArray(value.states) && Array.isArray(value.permissions))),
-        read('events', null, Array.isArray),
-        ...permittedModules.map(m => read(`records/${m}`, MODULE_PERMISSIONS[m], value => Boolean(value && Array.isArray(value.items)))),
+        track('overview', null, read('overview', null, value => Boolean(value && value.counts && Array.isArray(value.states) && Array.isArray(value.permissions)))),
+        track('events', null, read('events', null, Array.isArray)),
+        ...permittedModules.map(m => track('records', m, read(`records/${m}`, MODULE_PERMISSIONS[m], value => Boolean(value && Array.isArray(value.items))))),
       ]
-      const results = await Promise.allSettled(requests)
-      if (!alive) return
-      setWorkspace(previous => reconcileWorkspace(previous, granted, {
-        overview: results[0], events: results[1],
-        records: Object.fromEntries(permittedModules.map((module, i) => [module, results[i + 2]])),
-      }))
-      setRefreshing(false)
+      await Promise.all(requests)
+      if (alive && !controller.signal.aborted) setRefreshing(false)
     }
     load()
     return () => { alive = false; controller.abort() }
   // CorpWorkspace is remounted on account/corporation changes; revisions refresh the screen.
   }, [corp.id, corp.permissions.join(','), revision, screenRevision, onCorporateDenied])
+  const pendingNameModule = permittedModules.find(module => datasets[module]?.names_pending)
+  const pendingNameSnapshot = pendingNameModule ? datasets[pendingNameModule] : null
+  useEffect(() => { nameRefreshAttempts.current = 0 }, [pendingNameModule])
+  useEffect(() => {
+    // Re-read only the affected authorized local module once names arrive;
+    // never trigger a corporate ESI synchronization from this screen refresh.
+    if (!pendingNameModule || !pendingNameSnapshot || refreshing) return undefined
+    const controller = new AbortController()
+    const permission = MODULE_PERMISSIONS[pendingNameModule]
+    const delay = Math.min(120000, 5000 * (2 ** Math.min(nameRefreshAttempts.current, 5)))
+    const timer = setTimeout(async () => {
+      if (document.hidden) return
+      nameRefreshAttempts.current += 1
+      const refuse = () => {
+        if (!controller.signal.aborted)
+          setWorkspace(previous => revokeWorkspace(previous, corp.permissions, [permission]))
+      }
+      try {
+        const value = await api(`/api/corporations/${corp.id}/records/${pendingNameModule}`, {
+          signal: controller.signal, onRefusal: refuse,
+        })
+        if (!value || !Array.isArray(value.items)) throw new ApiError('Сервер вернул некорректные данные.', 502)
+        if (!controller.signal.aborted) setWorkspace(previous => {
+          // Do not restore a refused permission or overwrite a newer read.
+          if (previous.blocked || previous.denied.includes(permission) || previous.datasets[pendingNameModule] !== pendingNameSnapshot) return previous
+          return { ...previous, datasets: { ...previous.datasets, [pendingNameModule]: value } }
+        })
+      } catch (err) {
+        if (!controller.signal.aborted && !isTemporaryReadError(err)) refuse()
+      } finally { if (!controller.signal.aborted) setNameRefreshTick(v => v + 1) }
+    }, delay)
+    return () => { clearTimeout(timer); controller.abort() }
+  }, [corp.id, corp.permissions.join(','), pendingNameModule, pendingNameSnapshot, refreshing, nameRefreshTick])
+
   useEffect(() => {
     if (!syncing) return undefined
-    const interval = setInterval(() => { if (!document.hidden) setRevision(r => r + 1) }, 15000)
+    const interval = setInterval(() => { if (!document.hidden && !refreshingRef.current) setRevision(r => r + 1) }, 15000)
     const timeout = setTimeout(() => setSyncing(false), 120000)
     return () => { clearInterval(interval); clearTimeout(timeout) }
   }, [syncing])
@@ -616,14 +680,14 @@ function CorpWorkspace({ corp, session, view, navigate, openPilot, notify, openS
   else if (view === 'members') page = datasets.members ? <Members data={datasets.members} overview={overview} openPilot={openPilot} corpId={corp.id} isAdmin={session.user.is_admin} screenRevision={screenRevision}/> : notLoaded('Состав недоступен')
   else if (view === 'contracts') page = datasets.contracts ? <Contracts data={datasets.contracts} overview={overview} corpId={effectiveCorp.id} csrf={session.csrf}/> : notLoaded('Контракты недоступны')
   else if (view === 'structures') page = datasets.citadels || datasets.pos ? <Structures datasets={datasets} overview={overview}/> : notLoaded('Структуры недоступны')
-  else if (view === 'finance') page = datasets.wallets || datasets.journal || datasets.transactions ? <Finance datasets={datasets} overview={overview}/> : notLoaded('Финансы недоступны')
+  else if (view === 'finance') page = datasets.wallets || datasets.journal || datasets.transactions ? <Finance datasets={datasets} overview={overview} refreshing={refreshing}/> : notLoaded('Финансы недоступны')
   else if (view === 'corporate-extra') page = <CorporateExtraPage key={corp.id} corp={effectiveCorp} api={api} screenRevision={screenRevision}/>
   else if (view === 'events') page = events !== null ? <Events events={events}/> : notLoaded('Лента событий недоступна')
   else if (view === 'characters') page = <Characters session={session} refreshSession={refreshSession} notify={notify} startAuth={startAuth} openSource={openSource} openPilot={openPilot} busy={busy}/>
   else if (view === 'sources') page = overview ? <Sources corp={corp} overview={overview} openSource={openSource}/> : notLoaded('Источники недоступны')
   else if (view === 'admin') page = <Admin session={session} corps={allCorps} notify={notify} openPilot={openPilot}/>
   else if (view === 'integrations') page = <Integrations session={session} notify={notify}/>
-  else page = overview ? <Overview corp={effectiveCorp} overview={overview} datasets={datasets} events={events} navigate={navigate} openPilot={openPilot} csrf={session.csrf}/> : notLoaded('Обзор недоступен')
+  else page = overview ? <Overview corp={effectiveCorp} overview={overview} datasets={datasets} events={events} navigate={navigate} openPilot={openPilot} csrf={session.csrf} refreshing={refreshing}/> : notLoaded('Обзор недоступен')
   return <><div className="content-heading"><div><div className="breadcrumbs"><span>КОРПОРАТИВНЫЙ ЦЕНТР</span><ChevronRight size={13}/><b>{activePage.label.toUpperCase()}</b></div><h1>{view === 'overview' ? 'Обзор корпорации' : activePage.label}</h1><p>{view === 'overview' ? <>С возвращением, <strong>{session.user.name}</strong> <span className="hello-star">✦</span></> : corp.name + (corp.ticker ? ` · [${corp.ticker}]` : '')}</p></div><div className="content-heading-actions"><span className="heading-date"><Clock3 size={14}/> {date(Date.now() / 1000, false)}</span><button className="button button-secondary sync-button" onClick={runSync} disabled={refreshing}><RefreshCw size={15} className={refreshing ? 'spin' : ''}/> {session.user.is_admin ? 'Обновить данные' : 'Обновить экран'}</button></div></div>{error && <div className="inline-notice error-notice" role="alert"><AlertCircle size={17}/><span>{error}</span><button onClick={() => setRevision(r => r + 1)}>Повторить</button></div>}{page}<div className="subtle-footnote"><RefreshCw size={13}/><span>Экран обновляется каждые 5 минут в активной вкладке; получение из ESI зависит от кеша и доступа.</span></div><footer className="footer"><span>© КОРПУС · CORPORATION PLATFORM</span><span><ShieldCheck size={13}/> ДАННЫЕ EVE — ТОЛЬКО ДЛЯ ЧТЕНИЯ</span></footer></>
 }
 
@@ -821,7 +885,7 @@ function App() {
         {corpsError && <div className="inline-notice error-notice" role="alert"><AlertCircle size={17}/><span>{corpsError.temporary
           ? `Не удалось обновить список корпораций: ${corpsError.message} ${corps.length ? 'Показаны ранее полученные данные; права могли измениться.' : ''}`
           : corpsError.corporate ? 'Доступ к корпорации не подтверждён. Её данные скрыты.' : `Не удалось получить доступ к списку корпораций: ${corpsError.message} Данные скрыты.`}</span><button onClick={() => { loadCorps(); setScreenRevision(r => r + 1) }}>Повторить</button></div>}
-        {view === 'pilot' && pilotId ? <PilotPage key={`${session.user.id}:${pilotId}`} id={pilotId} session={session} api={api} navigate={navigate} startAuth={startAuth} notify={notify} screenRevision={screenRevision} busy={busy}/> : view === 'pilots' ? <PilotDirectory key={session.user.id} openPilot={openPilot} screenRevision={screenRevision} isAdmin={session.user.is_admin}/> : corp ? <CorpWorkspace key={`${session.mode}:${session.user.id}:${session.user.is_admin}:${corp.id}`} corp={corp} session={session} view={view} navigate={navigate} openPilot={openPilot} notify={notify} openSource={() => setSourceOpen(true)} refreshSession={refreshSession} startAuth={startAuth} allCorps={corps} screenRevision={screenRevision} onCorporateDenied={handleCorporateDenied} busy={busy}/> : <>
+        {view === 'pilot' && pilotId ? <PilotPage key={`${session.mode}:${session.user.id}:${session.user.is_admin}:${pilotId}`} id={pilotId} session={session} api={api} navigate={navigate} startAuth={startAuth} notify={notify} screenRevision={screenRevision} busy={busy}/> : view === 'pilots' ? <PilotDirectory key={session.user.id} openPilot={openPilot} screenRevision={screenRevision} isAdmin={session.user.is_admin}/> : corp ? <CorpWorkspace key={`${session.mode}:${session.user.id}:${session.user.is_admin}:${corp.id}`} corp={corp} session={session} view={view} navigate={navigate} openPilot={openPilot} notify={notify} openSource={() => setSourceOpen(true)} refreshSession={refreshSession} startAuth={startAuth} allCorps={corps} screenRevision={screenRevision} onCorporateDenied={handleCorporateDenied} busy={busy}/> : <>
           <div className="content-heading"><div><div className="breadcrumbs"><span>КОРПОРАТИВНЫЙ ЦЕНТР</span><ChevronRight size={13}/><b>{(ALL_PAGES.find(p => p.id === view)?.label || 'Обзор').toUpperCase()}</b></div><h1>{ALL_PAGES.find(p => p.id === view)?.label || 'Обзор'}</h1><p>Единая корпоративная группа</p></div></div>
           {view === 'characters' ? <Characters session={session} refreshSession={refreshSession} notify={notify} startAuth={startAuth} openSource={() => setSourceOpen(true)} openPilot={openPilot} busy={busy}/> : view === 'admin' && session.user.is_admin ? <Admin session={session} corps={corps} notify={notify} openPilot={openPilot}/> : view === 'integrations' && session.user.is_admin ? <Integrations session={session} notify={notify}/> : view === 'sources' && session.user.is_admin ? <Sources corp={null} overview={null} openSource={() => setSourceOpen(true)}/> : <section className="panel"><Empty title={corpsError ? 'Список корпораций недоступен' : 'Корпорация не подключена'} description={corpsError ? 'Проверьте соединение или права и повторите попытку.' : session.user.is_admin ? 'Привяжите персонажа, затем авторизуйте его как корпоративный источник ESI.' : 'Обратитесь к администратору за доступом к корпоративным разделам.'} action={!corpsError && session.user.is_admin && <button className="button button-primary" onClick={() => setSourceOpen(true)}><Plus size={15}/> Подключить источник</button>}/></section>}
         </>}

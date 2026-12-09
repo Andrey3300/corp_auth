@@ -426,7 +426,7 @@ def _set_error(db: Database, character_id: int, module: PilotModule, exc: sso.Ex
     now = int(time.time())
     delay = max(900, exc.retry_after, exc.cache_until - now)
     status = 'forbidden' if exc.status in (401, 403) else 'error'
-    with db.connection() as conn:
+    with sso.snapshot_lock(character_id), db.connection() as conn:
         conn.execute('''INSERT INTO pilot_snapshots(character_id,module,status,last_attempt_at,last_error,last_error_at,next_allowed_at)
                      VALUES(?,?,?,?,?,?,?) ON CONFLICT(character_id,module) DO UPDATE SET
                      status=CASE WHEN pilot_snapshots.status='forbidden' THEN 'forbidden' ELSE excluded.status END,
@@ -483,7 +483,7 @@ def verified_corporation(db: Database, settings: Settings, character_id: int) ->
                              "ON CONFLICT(key) DO UPDATE SET value=MAX(CAST(value AS INTEGER),CAST(excluded.value AS INTEGER))",
                              (str(now + max(900, exc.retry_after)),))
         raise
-    with db.connection() as conn:
+    with sso.snapshot_lock(character_id), db.connection() as conn:
         conn.execute('BEGIN IMMEDIATE')
         # Persist verification together with its cache deadline. If a later
         # callback transaction fails, stale membership must not remain trusted.
@@ -530,7 +530,7 @@ def _refresh_corporation(db: Database, settings: Settings, character_id: int):
     except sso.ExternalError:
         return
     profile = corporation_profile(db, settings, corp, allow_network=False)
-    with db.connection() as conn:
+    with sso.snapshot_lock(character_id), db.connection() as conn:
         conn.execute('UPDATE characters SET corporation_id=?,corporation_name=? WHERE id=?',
                      (corp, profile['corporation_name'], character_id))
         conn.execute('UPDATE pilot_authorizations SET verified_corporation_id=?,corporation_checked_at=? WHERE character_id=?',
@@ -542,7 +542,7 @@ def migrate_legacy_history(db: Database, settings: Settings, character_id: int, 
     Older experimental builds stored historical entries only in a snapshot.
     Keep existing archive entries on conflict and clear the old list only in
     the same transaction. Corrupt or unrecognized data is never discarded.
-    Callers serialize this with the character lock.
+    Callers serialize this with the snapshot lock.
     """
     if module.key not in HISTORY_IDENTITIES:
         return
@@ -582,7 +582,8 @@ def migrate_legacy_history(db: Database, settings: Settings, character_id: int, 
 def _save_snapshot(db: Database, settings: Settings, character_id: int, module: PilotModule,
                    data, complete: bool, warning: str, cache_until: int, progress, attempt: int):
     if module.key in HISTORY_IDENTITIES:
-        migrate_legacy_history(db, settings, character_id, module)
+        with sso.snapshot_lock(character_id):
+            migrate_legacy_history(db, settings, character_id, module)
     now = int(time.time())
     # Encrypt outside SQLite, then commit all rows and the checkpoint atomically.
     # Repeating a batch after a crash is safe because records have stable IDs.
@@ -604,7 +605,7 @@ def _save_snapshot(db: Database, settings: Settings, character_id: int, module: 
     else:
         encrypted_data = encrypt_json(settings, data)
         records = {}
-    with db.connection() as conn:
+    with sso.snapshot_lock(character_id), db.connection() as conn:
         conn.execute('BEGIN IMMEDIATE')
         for record_id, (sort_key, encrypted, before) in records.items():
             sql = '''INSERT INTO pilot_history(character_id,module,record_id,sort_key,data_encrypted,observed_at)
@@ -717,6 +718,25 @@ def plain_mail(value: str) -> str:
     return ''.join(parser.parts).strip()[:MAX_MAIL_BODY]
 
 
+def cached_mail_body(db: Database, settings: Settings, character_id: int, mail_id: int):
+    """Return an archived body without ESI; caller holds the snapshot lock.
+
+    A body is usable only for a known header while the mail snapshot and the
+    personal grant are still valid. Missing bodies fall back to the normal
+    on-demand path after the caller releases the snapshot lock.
+    """
+    with db.connection() as conn:
+        row = conn.execute("""SELECT b.data_encrypted FROM pilot_mail_bodies b
+                              JOIN pilot_history h ON h.character_id=b.character_id AND h.module='mail'
+                                  AND h.record_id=CAST(b.mail_id AS TEXT)
+                              JOIN pilot_snapshots s ON s.character_id=b.character_id AND s.module='mail'
+                              JOIN pilot_authorizations a ON a.character_id=b.character_id
+                              WHERE b.character_id=? AND b.mail_id=? AND b.data_encrypted IS NOT NULL
+                                AND s.data_encrypted IS NOT NULL AND s.status!='forbidden'
+                                AND a.state='ready'""", (character_id, mail_id)).fetchone()
+    return decrypt_json(settings, row['data_encrypted']) if row else None
+
+
 def mail_body(db: Database, settings: Settings, character_id: int, mail_id: int) -> dict:
     """Fetch one known header or return an already archived body. Lock required."""
     now = int(time.time())
@@ -752,7 +772,7 @@ def mail_body(db: Database, settings: Settings, character_id: int, mail_id: int)
                   'metadata': {key: value for key, value in data.items() if key not in ('body', 'subject')},
                   'truncated': len(data['body']) > MAX_MAIL_BODY}
         encrypted = encrypt_json(settings, result)
-        with db.connection() as conn:
+        with sso.snapshot_lock(character_id), db.connection() as conn:
             conn.execute('''INSERT INTO pilot_mail_bodies(character_id,mail_id,data_encrypted,last_success,next_allowed_at,last_error)
                          VALUES(?,?,?,?,?,NULL) ON CONFLICT(character_id,mail_id) DO UPDATE SET
                          data_encrypted=excluded.data_encrypted,last_success=excluded.last_success,
@@ -761,7 +781,7 @@ def mail_body(db: Database, settings: Settings, character_id: int, mail_id: int)
         return result
     except sso.ExternalError as exc:
         delay = max(900, exc.retry_after, exc.cache_until - now, 86400 if exc.http_status == 404 else 0)
-        with db.connection() as conn:
+        with sso.snapshot_lock(character_id), db.connection() as conn:
             conn.execute('''INSERT INTO pilot_mail_bodies(character_id,mail_id,next_allowed_at,last_error)
                          VALUES(?,?,?,?) ON CONFLICT(character_id,mail_id) DO UPDATE SET
                          next_allowed_at=excluded.next_allowed_at,last_error=excluded.last_error''',

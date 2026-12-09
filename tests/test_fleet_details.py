@@ -79,8 +79,10 @@ def test_fleet_rejects_unrelated_paths_and_hides_data_after_403(pilot_app, monke
         def deny(*_):
             raise sso.ExternalError('denied', status=403)
         monkeypatch.setattr(sso, 'esi_get', deny)
-        assert owner.post(url, headers=csrf(owner)).status_code == 403
-        result = owner.post(url, headers=csrf(owner)).json()
+        # The click first returns the saved detail and queues a due refresh.
+        assert owner.post(url, headers=csrf(owner)).json()['items'] == [fleet_member(7)]
+        assert pilot_app.state.detail_refreshes.run_once()
+        result = owner.get(url + '/cached').json()
         assert result['items'] is None and result['status'] == 'forbidden'
 
 
@@ -98,5 +100,8 @@ def test_unexpected_pagination_and_incomplete_fleet_result_keep_old_cache(pilot_
                 conn.execute("UPDATE pilot_details SET next_allowed_at=0 WHERE character_id=? AND kind='fleet_members'", (PILOT,))
             permit_next(pilot_app)
             monkeypatch.setattr(sso, 'esi_get', lambda *_, r=result, h=headers: (r, h))
-            response = owner.post(url, headers=csrf(owner)).json()
+            before = owner.post(url, headers=csrf(owner)).json()
+            assert before['items'] == [fleet_member(7)]
+            assert pilot_app.state.detail_refreshes.run_once()
+            response = owner.get(url + '/cached').json()
             assert response['status'] == 'error' and response['items'] == [fleet_member(7)]

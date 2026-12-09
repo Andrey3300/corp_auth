@@ -444,4 +444,4 @@ def test_extension_worker_is_not_started_when_disabled(ext_app, monkeypatch):
     app = create_app(settings)
     with TestClient(app, base_url='https://example.test'):
         pass
-    assert names == ['esi-sync']
+    assert names == ['esi-sync', 'eve-public-names']  # reference names are independent of the corporate extension

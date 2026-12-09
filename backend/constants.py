@@ -1,5 +1,5 @@
 # Shared with frontend/src/backendCompatibility.js; identifies the running build.
-APP_BUILD = 'korpus-pilot-2'
+APP_BUILD = 'korpus-pilot-4'
 
 from .pilot_catalog import PILOT_PERMISSIONS
 from .corporate_catalog import EXTENDED_PERMISSIONS

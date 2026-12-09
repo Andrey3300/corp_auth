@@ -23,6 +23,7 @@ from .constants import APP_BUILD, CORPORATE_PERMISSIONS, MODULE_PERMISSIONS, MOD
 from .corporate_catalog import EXTENDED_CATEGORIES, EXTENDED_MODULES, EXTENDED_SCOPES, disclosure as corporate_disclosure
 from .db import Database, audit, dump
 from .pilot_catalog import PILOT_DETAILS, PILOT_SCOPES, disclosure
+from .name_resolver import NameResolver
 from .security import (FLOW_COOKIE, SESSION_COOKIE, Principal, create_session, csrf_for,
                        get_principal, permissions_for, require_admin, require_csrf, require_permission, set_cookie, verify_mfa)
 
@@ -114,6 +115,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings.validate()
     db = Database(settings.database_path)
     db.initialize()
+    names = NameResolver(db, settings)
+    detail_refreshes = pilot_details.DetailRefreshQueue(db, settings)
     with db.connection() as conn:
         # Keep the legacy marker to reject incompatible databases on later starts.
         conn.execute("INSERT OR IGNORE INTO app_metadata(key,value) VALUES('mode','live')")
@@ -186,13 +189,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 pass
             stop.wait(60)
 
+    def detail_refresh_worker():
+        while not stop.wait(5):
+            try:
+                detail_refreshes.run_once()
+            except Exception:
+                # Never log private identifiers, response contents or tokens.
+                stop.wait(60)
+
+    def name_worker():
+        # A queue of public IDs is populated only from authorized snapshots.
+        # Resolution is independent of private collection and never blocks a page.
+        while not stop.wait(3):
+            try:
+                names.run_once()
+            except Exception:
+                # Retain queued IDs; never log IDs from private snapshots.
+                stop.wait(60)
+
+    def attach_names(result: dict) -> dict:
+        if result.get('items') is not None:
+            try:
+                result['names'], result['names_pending'] = names.for_payload(result['items'])
+            except (sqlite3.Error, ValueError, TypeError):
+                # Showing the saved snapshot is more important than enrichment.
+                result['names'], result['names_pending'] = {}, False
+        return result
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         threads = []
         if settings.start_worker:
             threads.append(threading.Thread(target=worker, name='esi-sync', daemon=True))
+            threads.append(threading.Thread(target=name_worker, name='eve-public-names', daemon=True))
             if settings.pilot_data_enabled:
                 threads.append(threading.Thread(target=pilot_worker, name='pilot-esi-sync', daemon=True))
+                threads.append(threading.Thread(target=detail_refresh_worker, name='pilot-detail-refresh', daemon=True))
             if settings.corporate_extended_enabled:
                 threads.append(threading.Thread(target=corporate_extended_worker, name='corporate-extra-sync', daemon=True))
             for thread in threads:
@@ -205,6 +237,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title='КОРПУС', docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.settings = settings
     app.state.db = db
+    app.state.names = names
+    app.state.detail_refreshes = detail_refreshes
 
     @app.middleware('http')
     async def security_headers(request: Request, call_next):
@@ -320,7 +354,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         # invalidated the old refresh token already. Persist a
                         # fail-closed marker *before* later checks/network/DB work;
                         # successful callbacks restore only the appropriate rows.
-                        with db.connection() as conn:
+                        with sso.snapshot_lock(character_id), db.connection() as conn:
                             conn.execute('BEGIN IMMEDIATE')
                             source_before = conn.execute('SELECT state,scopes FROM sources WHERE character_id=?', (character_id,)).fetchone()
                             pilot_before = conn.execute('SELECT state FROM pilot_authorizations WHERE character_id=?', (character_id,)).fetchone()
@@ -359,7 +393,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 raise
                             profile = {'corporation_id': None, 'corporation_name': None, 'ticker': ''}
                     now = int(time.time())
-                    with db.connection() as conn:
+                    with sso.snapshot_lock(character_id), db.connection() as conn:
                         conn.execute('BEGIN IMMEDIATE')
                         existing = conn.execute('SELECT * FROM characters WHERE id=?', (character_id,)).fetchone()
                         if existing and (not existing['owner_hash'] or not hmac.compare_digest(existing['owner_hash'], claims['owner_hash'])):
@@ -484,7 +518,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def pilot_profile(char_id: int, request: Request):
         valid_id(char_id)
         get_principal(request)
-        with sso.source_lock(char_id):
+        with sso.snapshot_lock(char_id):
             principal = get_principal(request)
             return pilots.profile(db, settings, principal, char_id)
 
@@ -528,7 +562,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                    limit: int = Query(default=100, ge=1, le=200)):
         valid_id(char_id)
         get_principal(request)
-        with sso.source_lock(char_id):
+        with sso.snapshot_lock(char_id):
             principal = get_principal(request)
             result = pilots.module_data(db, settings, principal, char_id, module, offset, limit)
             # Decrypting a large page can take time. Revalidate the session and
@@ -541,6 +575,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                             WHERE character_id=? AND module=?''', (char_id, module)).fetchone()
                 if not state or not state['has_data'] or state['status'] == 'forbidden':
                     raise HTTPException(404, 'Раздел недоступен')
+            result = attach_names(result)
+            # Enrichment itself can take time (large lists/SQLite contention).
+            principal = get_principal(request)
+            _module, context = pilots.authorize_module(db, settings, principal, char_id, module)
             if not context['owned'] and result['items'] is not None:
                 with db.connection() as conn:
                     audit(conn, principal.user_id, 'pilot.data_viewed', f'character={char_id}; category={module}')
@@ -570,7 +608,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         require_csrf(request, principal)
         if principal.is_admin:
             require_admin(principal)
-        with sso.source_lock(char_id), db.connection() as conn:
+        with sso.source_lock(char_id), sso.snapshot_lock(char_id), db.connection() as conn:
             principal = get_principal(request)
             require_csrf(request, principal)
             if principal.is_admin:
@@ -589,6 +627,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                          (f'pilot_corp_retry:{char_id}', f'pilot_mail_next:{char_id}', f'pilot_detail_next:{char_id}',
                           f'pilot_detail_turn:{char_id}', f'pilot_error_pause:{char_id}'))
             audit(conn, principal.user_id, 'pilot.personal_disabled', f'character={char_id}')
+        detail_refreshes.clear(char_id)
+        names.clear()
         return {'ok': True, 'message': 'Личные данные удалены с сайта. Отзыв доступа в CCP выполняется отдельно.'}
 
     @app.post('/api/pilots/{char_id}/mail/{mail_id}')
@@ -597,6 +637,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         valid_id(mail_id)
         principal = get_principal(request)
         require_csrf(request, principal)
+        # Already archived bodies are returned locally, without waiting for the
+        # background collector or initiating another ESI request. A missing
+        # body falls back to the network path only after releasing this lock.
+        with sso.snapshot_lock(char_id):
+            principal = get_principal(request)
+            require_csrf(request, principal)
+            pilots.authorize_module(db, settings, principal, char_id, 'mail')
+            try:
+                cached = pilot_sync.cached_mail_body(db, settings, char_id, mail_id)
+            except sso.ExternalError as exc:
+                raise HTTPException(503, exc.message) from exc
+            if cached is not None:
+                principal = get_principal(request)
+                require_csrf(request, principal)
+                _module, context = pilots.authorize_module(db, settings, principal, char_id, 'mail')
+                if pilot_sync.cached_mail_body(db, settings, char_id, mail_id) is None:
+                    raise HTTPException(404, 'Письмо не найдено или недоступно')
+                if not context['owned']:
+                    with db.connection() as conn:
+                        audit(conn, principal.user_id, 'pilot.mail_viewed', f'character={char_id}; mail={mail_id}')
+                return pilots.browser_numbers(cached)
+            # A known denial or an unknown header cannot become an eligible
+            # request by waiting behind the collector. Reject it locally.
+            with db.connection() as conn:
+                known = conn.execute("""SELECT 1 FROM pilot_history h
+                                        JOIN pilot_snapshots s ON s.character_id=h.character_id AND s.module='mail'
+                                        WHERE h.character_id=? AND h.module='mail' AND h.record_id=?
+                                          AND s.data_encrypted IS NOT NULL AND s.status!='forbidden'""",
+                                     (char_id, str(mail_id))).fetchone()
+            if not known:
+                raise HTTPException(404, 'Письмо не найдено или недоступно')
         with sso.source_lock(char_id):
             principal = get_principal(request)
             require_csrf(request, principal)
@@ -629,6 +700,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         detail = PILOT_DETAILS.get(kind)
         if not detail or len(record_id) > 40:
             raise HTTPException(404, 'Запись не найдена или недоступна')
+        # Return an already-saved detail locally. The worker refreshes ordinary
+        # details separately; an uncached detail still uses the on-demand path.
+        with sso.snapshot_lock(char_id):
+            principal = get_principal(request)
+            require_csrf(request, principal)
+            pilots.authorize_module(db, settings, principal, char_id, detail.module)
+            try:
+                cached = pilot_details.cached_detail(db, settings, char_id, kind, record_id)
+            except sso.ExternalError as exc:
+                status = exc.status if exc.status in (403, 404, 429) else 403 if exc.status == 401 else 503
+                raise HTTPException(status, exc.message) from exc
+            if cached is not None:
+                principal = get_principal(request)
+                require_csrf(request, principal)
+                _module, context = pilots.authorize_module(db, settings, principal, char_id, detail.module)
+                # Recheck the independent detail scope and known parent after
+                # decryption as well as the parent category and viewer's role.
+                try:
+                    pilot_details._authorized_detail(db, settings, char_id, kind, record_id)
+                except sso.ExternalError as exc:
+                    status = exc.status if exc.status in (403, 404, 429) else 503
+                    raise HTTPException(status, exc.message) from exc
+                cached = attach_names(cached)
+                principal = get_principal(request)
+                require_csrf(request, principal)
+                _module, context = pilots.authorize_module(db, settings, principal, char_id, detail.module)
+                if not context['owned']:
+                    with db.connection() as conn:
+                        audit(conn, principal.user_id, 'pilot.detail_viewed', f'character={char_id}; section={kind}; record={record_id}')
+                cached['refresh_pending'] = detail_refreshes.schedule_if_due(
+                    char_id, kind, pilot_details._record_id(detail, record_id))
+                return pilots.browser_numbers(cached)
         with sso.source_lock(char_id):
             principal = get_principal(request)
             require_csrf(request, principal)
@@ -645,9 +748,50 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if parent['items'] is None:
                 raise HTTPException(404, 'Раздел недоступен')
             context = pilots.pilot_context(db, principal, char_id)
+            result = attach_names(result)
+            result['refresh_pending'] = False
+            principal = get_principal(request)
+            require_csrf(request, principal)
+            _module, context = pilots.authorize_module(db, settings, principal, char_id, detail.module)
             if not context['owned'] and result['items'] is not None:
                 with db.connection() as conn:
                     audit(conn, principal.user_id, 'pilot.detail_viewed', f'character={char_id}; section={kind}; record={record_id}')
+            return pilots.browser_numbers(result)
+
+    @app.get('/api/pilots/{char_id}/details/{kind}/{record_id}/cached')
+    def pilot_detail_cached(char_id: int, kind: str, record_id: str, request: Request):
+        # Status/data revalidation for an open detail. Never refreshes tokens or
+        # contacts ESI, even if the background collector is still occupied.
+        valid_id(char_id)
+        detail = PILOT_DETAILS.get(kind)
+        if not detail or len(record_id) > 40:
+            raise HTTPException(404, 'Запись не найдена или недоступна')
+        with sso.snapshot_lock(char_id):
+            principal = get_principal(request)
+            pilots.authorize_module(db, settings, principal, char_id, detail.module)
+            try:
+                _detail, canonical, _parent, row = pilot_details._authorized_detail(db, settings, char_id, kind, record_id)
+                if row and row['data_encrypted'] and row['status'] != 'forbidden':
+                    result = pilot_details._detail_result(db, char_id, kind, canonical,
+                        pilot_sync.decrypt_json(settings, row['data_encrypted']), row['status'],
+                        row['last_success'], row['last_error'])
+                else:
+                    result = {'items': None, 'status': row['status'] if row else 'waiting',
+                              'last_success': row['last_success'] if row else None,
+                              'last_error': row['last_error'] if row else None, 'version_count': 0}
+            except sso.ExternalError as exc:
+                status = exc.status if exc.status in (403, 404) else 503
+                raise HTTPException(status, exc.message) from exc
+            principal = get_principal(request)
+            _module, context = pilots.authorize_module(db, settings, principal, char_id, detail.module)
+            result = attach_names(result)
+            principal = get_principal(request)
+            _module, context = pilots.authorize_module(db, settings, principal, char_id, detail.module)
+            result['refresh_pending'] = detail_refreshes.is_pending(char_id, kind, canonical)
+            if not context['owned'] and result['items'] is not None:
+                with db.connection() as conn:
+                    audit(conn, principal.user_id, 'pilot.detail_viewed',
+                          f'character={char_id}; section={kind}; record={canonical}')
             return pilots.browser_numbers(result)
 
     @app.get('/api/pilots/{char_id}/details/{kind}/{record_id}/versions')
@@ -659,7 +803,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         detail = PILOT_DETAILS.get(kind)
         if not detail or len(record_id) > 40:
             raise HTTPException(404, 'Запись не найдена или недоступна')
-        with sso.source_lock(char_id):
+        with sso.snapshot_lock(char_id):
             principal = get_principal(request)
             if pilots.module_data(db, settings, principal, char_id, detail.module, 0, 1)['items'] is None:
                 raise HTTPException(404, 'Раздел недоступен')
@@ -768,9 +912,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if not isinstance(item.get('_archived'), bool):
                     item['_archived'] = row['observed_at'] < state['last_success']
             result.append(item)
+        # Permissions can change while decoding a large stored collection.
+        require_permission(request, get_principal(request), corp_id, permission)
         response = {'items': result, 'state': state_dict(state)}
         if module == 'members':
             response['unresolved_names'] = unresolved_names
+        attach_names(response)
+        for item in result:
+            for field in ('type', 'system'):
+                if not item.get(f'{field}_name') and item.get(f'{field}_id') is not None:
+                    item[f'{field}_name'] = response.get('names', {}).get(f"{field}_id:{item[f'{field}_id']}", '')
+        require_permission(request, get_principal(request), corp_id, permission)
         return pilots.browser_numbers(response)
 
     @app.post('/api/corporations/{corp_id}/contracts/{contract_id}/{kind}')
@@ -811,6 +963,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         else:
             result['total'] = None
         result['offset'] = offset
+        result = attach_names(result)
+        principal = get_principal(request)
+        require_csrf(request, principal)
+        require_permission(request, principal, corp_id, 'contracts')
+        try:
+            corporate_contracts.require_parent(db, corp_id, contract_id, kind)
+        except sso.ExternalError as exc:
+            raise HTTPException(404, exc.message) from exc
+        if result['items'] is not None:
+            with db.connection() as conn:
+                current = conn.execute('''SELECT status,data_encrypted IS NOT NULL AS has_data FROM corporate_contract_details
+                                          WHERE corporation_id=? AND contract_id=? AND kind=?''',
+                                       (corp_id, contract_id, kind)).fetchone()
+            if not current or not current['has_data'] or current['status'] == 'forbidden':
+                raise HTTPException(404, 'Подробности недоступны')
         return pilots.browser_numbers(result)
 
     @app.get('/api/corporations/{corp_id}/extended')
@@ -858,6 +1025,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if not state or not state['has_data'] or state['status'] == 'forbidden':
                     raise HTTPException(404, 'Раздел недоступен')
                 audit(conn, principal.user_id, 'corporate.extended_viewed', f'corporation={corp_id}; section={key}')
+        result = attach_names(result)
+        principal = get_principal(request)
+        require_permission(request, principal, corp_id, module.category)
+        if result['items'] is not None:
+            with db.connection() as conn:
+                state = conn.execute('''SELECT status,data_encrypted IS NOT NULL AS has_data FROM corporate_extended_snapshots
+                                        WHERE corporation_id=? AND module=?''', (corp_id, key)).fetchone()
+            if not state or not state['has_data'] or state['status'] == 'forbidden':
+                raise HTTPException(404, 'Раздел недоступен')
         return pilots.browser_numbers(result)
 
     @app.get('/api/corporations/{corp_id}/events')
@@ -912,7 +1088,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         require_csrf(request, principal)
         if principal.is_admin:
             require_admin(principal)
-        with sso.source_lock(char_id), db.connection() as conn:
+        with sso.source_lock(char_id), sso.snapshot_lock(char_id), db.connection() as conn:
             principal = get_principal(request)
             require_csrf(request, principal)
             if principal.is_admin:
@@ -939,6 +1115,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 next_char = conn.execute('SELECT id FROM characters WHERE user_id=? ORDER BY created_at,id LIMIT 1', (principal.user_id,)).fetchone()
                 conn.execute('UPDATE characters SET is_primary=1 WHERE id=?', (next_char['id'],))
             audit(conn, principal.user_id, 'character.unlinked', f'character={char_id}')
+        detail_refreshes.clear(char_id)
+        names.clear()
         response = JSONResponse({'ok': True, 'account_deleted': count == 1})
         if count == 1:
             response.delete_cookie(SESSION_COOKIE, path='/', secure=settings.secure_cookie, httponly=True, samesite='lax')

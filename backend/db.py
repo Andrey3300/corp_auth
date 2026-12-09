@@ -152,6 +152,15 @@ CREATE TABLE IF NOT EXISTS pilot_detail_versions (
 );
 CREATE INDEX IF NOT EXISTS pilot_detail_versions_order
     ON pilot_detail_versions(character_id,kind,record_id,id DESC);
+-- The lookup cache is shared reference data, not a mapping from characters to
+-- their records. Hash IDs and encrypt names, because even public IDs gathered
+-- from personal snapshots may otherwise reveal which names were looked up.
+CREATE TABLE IF NOT EXISTS eve_public_names (
+    id_hash TEXT PRIMARY KEY,
+    data_encrypted TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS eve_public_names_expiry ON eve_public_names(expires_at);
 -- Public ESI identity/history can also be viewed for an unlinked roster member,
 -- so this cache deliberately has no characters FK. It does not grant personal
 -- access and is removed when the site character is unlinked or a vanished
@@ -308,6 +317,39 @@ def assert_live_database(conn: sqlite3.Connection) -> None:
         raise RuntimeError('Выбрана не live-база или база прежнего демонстрационного режима. Укажите существующую live-базу в DATABASE_PATH; не удаляйте и не перезаписывайте файлы базы.')
 
 
+def prepare_name_cache(conn: sqlite3.Connection) -> None:
+    """Reset only the known disposable plaintext cache from an interim build.
+
+    It is not an archive or a source of personal snapshots: names will be
+    resolved again as authorized records are displayed. Unknown table layouts
+    fail closed rather than dropping data from a different database version.
+    """
+    exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='eve_public_names'").fetchone()
+    if not exists:
+        return
+    columns = {row['name'] for row in conn.execute('PRAGMA table_info(eve_public_names)')}
+    if columns == {'id_hash', 'data_encrypted', 'expires_at'}:
+        return
+    legacy = (
+        {'id', 'name', 'category', 'expires_at'},
+        {'id', 'name', 'expires_at'},
+        {'entity_id', 'name', 'category', 'expires_at'},
+    )
+    if columns not in legacy:
+        raise RuntimeError('Неизвестная схема кеша названий EVE. Остановите сервер и проверьте резервную копию базы перед обновлением.')
+    for table in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+        references = conn.execute('SELECT "table" FROM pragma_foreign_key_list(?)', (table['name'],)).fetchall()
+        if any(row['table'] == 'eve_public_names' for row in references):
+            raise RuntimeError('Кеш названий связан с другими таблицами. Остановите сервер и проверьте резервную копию базы перед обновлением.')
+    # An explicit transaction prevents a crash between removal and creation
+    # from leaving an incompatible intermediate table behind.
+    conn.execute('BEGIN IMMEDIATE')
+    conn.execute('DROP TABLE eve_public_names')
+    conn.execute('CREATE TABLE eve_public_names (id_hash TEXT PRIMARY KEY, data_encrypted TEXT NOT NULL, expires_at INTEGER NOT NULL)')
+    conn.execute('CREATE INDEX eve_public_names_expiry ON eve_public_names(expires_at)')
+    conn.commit()
+
+
 def check_existing_database(path: str) -> bool:
     """Inspect an existing database without creating or changing it."""
     if path == ':memory:':
@@ -356,6 +398,7 @@ class Database:
         with self.connection() as conn:
             # Check before CREATE/ALTER, WAL changes, cleanup, or role seeding.
             assert_live_database(conn)
+            prepare_name_cache(conn)
             conn.executescript(SCHEMA)
             # Older test databases did not bind characters to EVE's owner hash.
             # Never populate legacy rows from an unverified subsequent login.

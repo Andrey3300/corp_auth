@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 import uuid
+from collections import OrderedDict
 
 from . import sso
 from .cache import cache_deadline, single_page_response
@@ -203,7 +205,7 @@ def _failure(db: Database, character_id: int, detail: PilotDetail, record_id: st
     # failed ID for a day, but don't pause unrelated, still available details
     # for 15 minutes. One request/minute still protects the error budget.
     character_delay = min(delay, 60 if exc.status == 404 else 900)
-    with db.connection() as conn:
+    with sso.snapshot_lock(character_id), db.connection() as conn:
         conn.execute('''UPDATE pilot_details SET status=CASE WHEN status='forbidden' THEN 'forbidden' ELSE ? END,
                         last_attempt_at=?,last_error=?,next_allowed_at=?
                         WHERE character_id=? AND kind=? AND record_id=?''',
@@ -258,6 +260,81 @@ def _detail_result(db: Database, character_id: int, kind: str, record_id: str,
                              (character_id, kind, record_id)).fetchone()[0]
     return {'items': items, 'status': status, 'last_success': last_success,
             'last_error': last_error, 'version_count': count}
+
+
+class DetailRefreshQueue:
+    """Small in-memory queue for refreshing details after serving a cache hit."""
+    MAX_PENDING = 512
+
+    def __init__(self, db: Database, settings: Settings):
+        self.db, self.settings = db, settings
+        self._lock = threading.Lock()
+        self._pending = OrderedDict()
+        self._inflight = set()
+
+    def schedule_if_due(self, character_id: int, kind: str, record_id: str) -> bool:
+        now = int(time.time())
+        with self.db.connection() as conn:
+            row = conn.execute('SELECT next_allowed_at FROM pilot_details WHERE character_id=? AND kind=? AND record_id=?',
+                               (character_id, kind, record_id)).fetchone()
+            pauses = conn.execute("SELECT value FROM app_metadata WHERE key IN (?,?,?)",
+                                  (f'pilot_detail_next:{character_id}', f'pilot_error_pause:{character_id}',
+                                   'esi_cooldown_until')).fetchall()
+        job = (character_id, kind, record_id)
+        with self._lock:
+            if job in self._inflight or job in self._pending:
+                return True
+            if (not row or row['next_allowed_at'] > now or any(int(p['value']) > now for p in pauses)
+                    or len(self._pending) >= self.MAX_PENDING):
+                return False
+            self._pending[job] = None
+            return True
+
+    def is_pending(self, character_id: int, kind: str, record_id: str) -> bool:
+        with self._lock:
+            job = (character_id, kind, record_id)
+            return job in self._pending or job in self._inflight
+
+    def clear(self, character_id: int) -> None:
+        with self._lock:
+            for job in list(self._pending):
+                if job[0] == character_id:
+                    del self._pending[job]
+
+    def run_once(self) -> bool:
+        with self._lock:
+            if not self._pending:
+                return False
+            job, _ = self._pending.popitem(last=False)
+            self._inflight.add(job)
+        try:
+            character_id, kind, record_id = job
+            with sso.source_lock(character_id):
+                # Revalidates consent, scope, known parent, and all ESI pauses.
+                get_detail(self.db, self.settings, character_id, kind, record_id, refresh_cached=True)
+        except sso.ExternalError:
+            pass  # Failure/cooldown is stored by the collector where applicable.
+        finally:
+            with self._lock:
+                self._inflight.discard(job)
+        return True
+
+
+def cached_detail(db: Database, settings: Settings, character_id: int, kind: str, raw_id: str):
+    """Read a known, authorized detail without fetching or changing ESI state.
+
+    Caller holds the snapshot lock and separately checks the viewer's role.
+    A known refusal is also returned locally without disclosing old content;
+    only a genuinely missing detail falls back to the source-locked path.
+    """
+    _detail, record_id, _parent, row = _authorized_detail(db, settings, character_id, kind, raw_id)
+    if row and row['status'] == 'forbidden':
+        return {'items': None, 'status': 'forbidden', 'last_success': row['last_success'],
+                'last_error': row['last_error'] or 'ESI отказал в доступе.', 'version_count': 0}
+    if not row or not row['data_encrypted']:
+        return None
+    return _detail_result(db, character_id, kind, record_id, decrypt_json(settings, row['data_encrypted']),
+                          row['status'], row['last_success'], row['last_error'])
 
 
 def get_detail(db: Database, settings: Settings, character_id: int, kind: str,
@@ -339,7 +416,7 @@ def get_detail(db: Database, settings: Settings, character_id: int, kind: str,
         try:
             encrypted = encrypt_json(settings, result)
             deadline = max(now + detail.ttl, cache_deadline(headers, time.time()))
-            with db.connection() as conn:
+            with sso.snapshot_lock(character_id), db.connection() as conn:
                 conn.execute('BEGIN IMMEDIATE')
                 current = conn.execute('''SELECT data_encrypted,last_success FROM pilot_details
                                           WHERE character_id=? AND kind=? AND record_id=?''',
