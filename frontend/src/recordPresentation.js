@@ -1,5 +1,7 @@
 // Names are supplied by the server only for IDs in an authorized snapshot.
 // Keep unknown IDs visible as IDs; never invent a name for unresolved data.
+import { plainEveTitle } from './pilotPresentation.js'
+
 const NAME_FIELDS = new Set([
   'type_id', 'skill_id', 'ship_type_id', 'product_type_id', 'blueprint_type_id',
   'implant_type_id', 'system_id', 'solar_system_id', 'station_id', 'region_id',
@@ -11,7 +13,13 @@ const TYPES = {
   daily_goal_payouts: 'Награда за ежедневное задание',
   player_donation: 'Перевод игрока',
   market_transaction: 'Рыночная операция',
+  bounty: 'Bounty', bounty_prize: 'Bounty-награда',
   bounty_prizes: 'Награда за уничтожение',
+  bounty_prize_corporation_tax: 'Налог с bounty',
+  bounty_reimbursement: 'Возмещение bounty', bounty_surcharge: 'Сбор bounty',
+  npc_bounty_security_tax: 'Налог с наград NPC',
+  corporation_payment: 'Операция corporation_payment',
+  corporation_account_deposit: 'Взнос в кошелёк корпорации',
   corporation_account_withdrawal: 'Вывод из кошелька корпорации',
 }
 export function resolvedName(field, value, names = {}) {
@@ -32,7 +40,7 @@ export function readableType(value) {
 function text(value) {
   return typeof value === 'string' && value.trim() && value.trim() !== '-' ? value.trim() : ''
 }
-export function recordTitle(item, index, names = {}) {
+export function recordTitle(item, index, names = {}, formatEveTitle = false) {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return `Запись ${index + 1}`
   const typeField = ['type_id', 'skill_id', 'ship_type_id', 'product_type_id', 'implant_type_id', 'blueprint_type_id']
     .find(field => item[field] !== undefined && item[field] !== null)
@@ -47,7 +55,8 @@ export function recordTitle(item, index, names = {}) {
   ]
   const entity = entities.find(([field]) => item[field] !== undefined && item[field] !== null)
   const entityName = entity && resolvableField(entity[0], item) && resolvedName(entity[0], item[entity[0]], names)
-  return text(item.subject) || text(item.title) || text(item.name) || typeName || text(item.corporation_name) ||
+  const displayTitle = value => formatEveTitle ? plainEveTitle(value) : value
+  return text(item.subject) || text(displayTitle(item.title)) || text(displayTitle(item.name)) || typeName || text(item.corporation_name) ||
     text(item.description) || readableType(item.ref_type) || text(item.note) ||
     (typeField ? `Тип #${item[typeField]}` : entityName || (entity ? `${entity[1]} #${item[entity[0]]}` : `Запись ${index + 1}`))
 }

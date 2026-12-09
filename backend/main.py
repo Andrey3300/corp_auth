@@ -561,12 +561,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get('/api/pilots/{char_id}/data/{module}')
     def pilot_data(char_id: int, module: str, request: Request,
                    offset: int = Query(default=0, ge=0, le=1000000000),
-                   limit: int = Query(default=100, ge=1, le=200)):
+                   limit: int = Query(default=100, ge=1, le=200),
+                   journal_filter: str = Query(default='all', max_length=32)):
         valid_id(char_id)
         get_principal(request)
         with sso.snapshot_lock(char_id):
             principal = get_principal(request)
-            result = pilots.module_data(db, settings, principal, char_id, module, offset, limit)
+            result = pilots.module_data(db, settings, principal, char_id, module, offset, limit, journal_filter)
             # Decrypting a large page can take time. Revalidate the session and
             # role after that work, not only before waiting for the lock.
             principal = get_principal(request)
@@ -745,20 +746,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except sso.ExternalError as exc:
                 status = exc.status if exc.status in (403, 404, 429) else 403 if exc.status == 401 else 503
                 raise HTTPException(status, exc.message) from exc
-            principal = get_principal(request)
-            parent = pilots.module_data(db, settings, principal, char_id, detail.module, 0, 1)
-            if parent['items'] is None:
-                raise HTTPException(404, 'Раздел недоступен')
-            context = pilots.pilot_context(db, principal, char_id)
-            result = attach_names(result)
-            result['refresh_pending'] = False
-            principal = get_principal(request)
-            require_csrf(request, principal)
-            _module, context = pilots.authorize_module(db, settings, principal, char_id, detail.module)
-            if not context['owned'] and result['items'] is not None:
-                with db.connection() as conn:
-                    audit(conn, principal.user_id, 'pilot.detail_viewed', f'character={char_id}; section={kind}; record={record_id}')
-            return pilots.browser_numbers(result)
+            # A parent, its independent detail scope, the viewer's role or the
+            # session may have changed while CCP was answering. Recheck all of
+            # them under the snapshot lock before disclosing the result.
+            with sso.snapshot_lock(char_id):
+                principal = get_principal(request)
+                require_csrf(request, principal)
+                parent = pilots.module_data(db, settings, principal, char_id, detail.module, 0, 1)
+                if parent['items'] is None:
+                    raise HTTPException(404, 'Раздел недоступен')
+                try:
+                    _detail, _id, _parent, current = pilot_details._authorized_detail(db, settings, char_id, kind, record_id)
+                except sso.ExternalError as exc:
+                    status = exc.status if exc.status in (403, 404, 429) else 503
+                    raise HTTPException(status, exc.message) from exc
+                if result['items'] is not None and (not current or current['status'] == 'forbidden'):
+                    raise HTTPException(404, 'Подробности сейчас недоступны')
+                result = attach_names(result)
+                result['refresh_pending'] = False
+                principal = get_principal(request)
+                require_csrf(request, principal)
+                _module, context = pilots.authorize_module(db, settings, principal, char_id, detail.module)
+                if not context['owned'] and result['items'] is not None:
+                    with db.connection() as conn:
+                        audit(conn, principal.user_id, 'pilot.detail_viewed', f'character={char_id}; section={kind}; record={record_id}')
+                return pilots.browser_numbers(result)
 
     @app.get('/api/pilots/{char_id}/details/{kind}/{record_id}/cached')
     def pilot_detail_cached(char_id: int, kind: str, record_id: str, request: Request):

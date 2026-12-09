@@ -143,6 +143,10 @@ PILOT_DETAILS = {d.key: d for d in (
     # structure; we never enumerate or query an arbitrary browser-provided ID.
     PilotDetail('asset_structure', 'Структура размещения', 'assets', '/universe/structures/{id}', 'location_id', 'object',
                 when_field='location_type', when_value='other', auto=False, scope='esi-universe.read_structures.v1'),
+    # A current location explicitly identifying a structure may use the same
+    # restricted read-only endpoint. Never enumerate IDs or query automatically.
+    PilotDetail('location_structure', 'Узнать название структуры', 'location', '/universe/structures/{id}', 'structure_id', 'object',
+                auto=False, scope='esi-universe.read_structures.v1'),
     # Only the fleet_id from the pilot's already-consented current fleet is
     # usable. ESI can additionally require an appropriate in-game fleet role.
     # Never enumerate fleet IDs or poll rapidly changing fleet membership.

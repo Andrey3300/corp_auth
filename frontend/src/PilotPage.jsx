@@ -1,6 +1,8 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertCircle, ArrowLeft, Boxes, CheckCircle2, ChevronDown, ChevronRight, Clock3, Database, LockKeyhole, Mail, RefreshCw, ShieldCheck, Wallet } from 'lucide-react'
 import { readableType, recordMeta, recordTitle, resolvableField, resolvedName } from './recordPresentation'
+import { corporationTimeline, plainEveTitle, shipNamePresentation } from './pilotPresentation'
+import { groupSkills, skillLevel, skillName } from './skillPresentation'
 import { isTemporaryReadError } from './workspaceData'
 
 const FIELD_LABELS = {
@@ -8,15 +10,15 @@ const FIELD_LABELS = {
   id: 'ID', item_id: 'ID предмета', type_id: 'Тип предмета', location_id: 'Местоположение',
   location_flag: 'Размещение', location_type: 'Тип местоположения', quantity: 'Количество',
   transaction_id: 'ID сделки', unit_price: 'Цена за единицу', is_buy: 'Покупка',
-  client_id: 'Контрагент', first_party_id: 'Отправитель', second_party_id: 'Получатель',
+  client_id: 'Контрагент', first_party_id: 'Первая сторона (ESI)', second_party_id: 'Вторая сторона (ESI)',
   contract_id: 'ID контракта', issuer_id: 'Издатель', assignee_id: 'Получатель',
   date_issued: 'Создан', date_expired: 'Истекает', status: 'Статус', title: 'Название',
   price: 'Цена', reward: 'Награда', collateral: 'Залог', type: 'Тип',
   mail_id: 'ID письма', subject: 'Тема', from: 'Отправитель', timestamp: 'Дата',
   contact_id: 'Контакт', contact_type: 'Тип контакта', standing: 'Отношение', label_ids: 'Метки',
-  skills: 'Навыки', skill_id: 'Навык', trained_skill_level: 'Уровень', active_skill_level: 'Активный уровень',
+  skills: 'Навыки', skill_id: 'Навык', trained_skill_level: 'Изученный уровень', active_skill_level: 'Активный уровень',
   skillpoints_in_skill: 'Очки навыка', total_sp: 'Всего очков навыков', unallocated_sp: 'Нераспределённые очки',
-  queue_position: 'Место в очереди', finished_level: 'Уровень', finish_date: 'Завершение', start_date: 'Начало',
+  queue_position: 'Позиция ESI (от 0)', finished_level: 'Целевой уровень', finish_date: 'Завершение', start_date: 'Начало',
   implant_type_id: 'Имплант', jump_clones: 'Джамп-клоны', implants: 'Импланты',
   solar_system_id: 'Система', station_id: 'Станция', structure_id: 'ID структуры',
   ship_type_id: 'Тип корабля', ship_name: 'Название корабля', ship_item_id: 'ID корабля', online: 'В сети',
@@ -24,7 +26,8 @@ const FIELD_LABELS = {
   order_id: 'ID ордера', volume_total: 'Объём', volume_remain: 'Осталось', issued: 'Размещён',
   job_id: 'ID работы', activity_id: 'ID деятельности', runs: 'Количество циклов',
   facility_id: 'ID комплекса', product_type_id: 'ID продукта', end_date: 'Завершение',
-  loyalty_points: 'Очки лояльности', corporation_id: 'Корпорация',
+  loyalty_points: 'Очки лояльности', corporation_id: 'Корпорация', corporation_name: 'Название корпорации',
+  record_id: 'ID записи', is_deleted: 'Отметка ESI об удалении',
 }
 
 const invalidRead = () => Object.assign(new Error('Сервер вернул некорректные данные.'), { status: 502 })
@@ -48,6 +51,7 @@ const formatAmount = value => Number.isFinite(Number(value))
   ? `${new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 }).format(Number(value))} ISK` : '—'
 
 const NamesContext = createContext({})
+const TitlesContext = createContext(false)
 export function NamesProvider({ names, children }) {
   return <NamesContext.Provider value={names || {}}>{children}</NamesContext.Provider>
 }
@@ -64,18 +68,43 @@ function NestedArray({ items, field }) {
 }
 export function Value({ value, field = '', resolveField = true }) {
   const names = useContext(NamesContext)
+  const formatEveTitle = useContext(TitlesContext)
   if (Array.isArray(value)) return <NestedArray items={value} field={field}/>
   if (value && typeof value === 'object') return <dl className="pilot-fields">{Object.entries(value).map(([key, item]) =>
     <div key={key}><dt>{prettyKey(key)}</dt><dd><Value value={item} field={key} resolveField={resolvableField(key, value)}/></dd></div>)}</dl>
   const name = resolveField ? resolvedName(field, value, names) : ''
   if (name) return <span className="pilot-value">{name} <small className="resolved-id">#{String(value)}</small></span>
+  if (field === 'ship_name' && typeof value === 'string') {
+    const displayed = shipNamePresentation(value)
+    if (displayed.decoded) return <div className="pilot-value">{displayed.text} <small className="resolved-id">возможное декодирование</small><details className="pilot-raw"><summary>Исходный текст ESI</summary><code>{value}</code></details></div>
+    return <span className="pilot-value">{value || '—'}</span>
+  }
+  if (formatEveTitle && (field === 'title' || field === 'name') && typeof value === 'string') {
+    const displayed = plainEveTitle(value)
+    if (displayed !== value) return <div className="pilot-value">{displayed || '—'}<details className="pilot-raw"><summary>Исходный текст ESI</summary><code>{value}</code></details></div>
+  }
   return <span className="pilot-value">{field === 'ref_type' ? readableType(value) : scalar(value)}</span>
 }
-export function RecordList({ items, details = [], onOpen, onClose, onVersions, detail, detailBusy }) {
+function DetailBlock({ item, actions, onOpen, onVersions, detail, detailBusy }) {
+  const shown = actions.find(option => detail?.kind === option.key && detail.recordId === String(item[option.id_field]))
+  return <>{actions.length > 0 && <div className="pilot-detail-actions">{actions.map(option => <button type="button" key={option.key} disabled={detailBusy || option.available === false} title={option.available === false ? 'Владелец должен заново подтвердить дополнительное разрешение ESI' : undefined} onClick={() => onOpen(item, option)}>{option.label}{option.available === false ? ' · нет разрешения' : ''}</button>)}</div>}
+    {shown && <div className="pilot-detail"><strong>{shown.label}</strong>{detail.loading ? <p>Загружаем подробности…</p> : detail.error ? <p>{detail.error}</p> : <>
+      {detail.last_success && <small>Получено: {shortDate(detail.last_success)} (время браузера)</small>}
+      {detail.last_error && <p>{detail.last_error}</p>}
+      {detail.items === null ? <p>Подробности ожидают загрузки или недоступны.</p> : <Value value={detail.items}/>}
+      {detail.version_count > 0 && <div className="pilot-detail-versions">
+        <p>Ранее сохранённые изменения: {detail.version_count}. Это только версии, полученные сайтом, а не полная история ESI.</p>
+        {detail.versions?.map((version, versionIndex) => <details key={versionIndex}><summary>Получено: {shortDate(version.last_success)} (время браузера)</summary><Value value={version.items}/></details>)}
+        {detail.versionsError && <p role="alert">{detail.versionsError}</p>}
+        {(!detail.versions || detail.nextVersionOffset !== null) && <button type="button" className="text-link" disabled={detailBusy} onClick={() => onVersions(detail.versions ? detail.nextVersionOffset : 0)}>{detail.versionsLoading ? 'Загружаем…' : detail.versions ? 'Показать ещё версии' : 'Показать предыдущие версии'}</button>}
+      </div>}</>}
+    </div>}</>
+}
+export function RecordList({ items, details = [], onOpen, onClose, onVersions, detail, detailBusy, formatEveTitles = false }) {
   const names = useContext(NamesContext)
-  return <div className="pilot-records">{items.map((item, index) => {
+  return <TitlesContext.Provider value={formatEveTitles}><div className="pilot-records">{items.map((item, index) => {
     const object = item && typeof item === 'object' && !Array.isArray(item) ? item : null
-    const title = recordTitle(item, index, names)
+    const title = recordTitle(item, index, names, formatEveTitles)
     const meta = recordMeta(item, names)
     const actions = object ? details.filter(option => item[option.id_field] != null && (!option.when_field || item[option.when_field] === option.when_value)) : []
     const shown = actions.find(option => detail?.kind === option.key && detail.recordId === String(item[option.id_field]))
@@ -84,20 +113,10 @@ export function RecordList({ items, details = [], onOpen, onClose, onVersions, d
     }}>
       <summary className="pilot-record-head"><span className="record-glyph"><Boxes size={17}/></span><span className="record-heading"><strong>{title}</strong>{meta && <small>{meta}</small>}</span><span className="record-expand">Подробнее <ChevronDown size={16}/></span></summary>
       <div className="pilot-record-content"><Value value={item}/>
-      {actions.length > 0 && <div className="pilot-detail-actions">{actions.map(option => <button type="button" key={option.key} disabled={detailBusy || option.available === false} title={option.available === false ? 'Владелец должен заново подтвердить дополнительное разрешение ESI' : undefined} onClick={() => onOpen(item, option)}>{option.label}{option.available === false ? ' · нет разрешения' : ''}</button>)}</div>}
-      {shown && <div className="pilot-detail"><strong>{shown.label}</strong>{detail.loading ? <p>Загружаем подробности…</p> : detail.error ? <p>{detail.error}</p> : <>
-        {detail.last_success && <small>Получено: {shortDate(detail.last_success)} (время браузера)</small>}
-        {detail.last_error && <p>{detail.last_error}</p>}
-        {detail.items === null ? <p>Подробности ожидают загрузки или недоступны.</p> : <Value value={detail.items}/>}
-        {detail.version_count > 0 && <div className="pilot-detail-versions">
-          <p>Ранее сохранённые изменения: {detail.version_count}. Это только версии, полученные сайтом, а не полная история ESI.</p>
-          {detail.versions?.map((version, versionIndex) => <details key={versionIndex}><summary>Получено: {shortDate(version.last_success)} (время браузера)</summary><Value value={version.items}/></details>)}
-          {detail.versionsError && <p role="alert">{detail.versionsError}</p>}
-          {(!detail.versions || detail.nextVersionOffset !== null) && <button type="button" className="text-link" disabled={detailBusy} onClick={() => onVersions(detail.versions ? detail.nextVersionOffset : 0)}>{detail.versionsLoading ? 'Загружаем…' : detail.versions ? 'Показать ещё версии' : 'Показать предыдущие версии'}</button>}
-        </div>}</>}
-      </div>}</div>
+        <DetailBlock item={item} actions={actions} onOpen={onOpen} onVersions={onVersions} detail={detail} detailBusy={detailBusy}/>
+      </div>
     </details>
-  })}</div>
+  })}</div></TitlesContext.Provider>
 }
 function DataObject({ value, details, onOpen, onClose, onVersions, detail, detailBusy }) {
   const field = details?.find(option => option.array_field)?.array_field
@@ -107,10 +126,65 @@ function DataObject({ value, details, onOpen, onClose, onVersions, detail, detai
       {value[field].length ? <RecordList items={value[field]} details={details} onOpen={onOpen} onClose={onClose} onVersions={onVersions} detail={detail} detailBusy={detailBusy}/> : <div className="pilot-empty"><Boxes size={21}/><strong>В этой выборке записей нет</strong></div>}</>
   }
   if (!field && value && typeof value === 'object' && details?.some(option => value[option.id_field] != null)) {
-    return <RecordList items={[value]} details={details} onOpen={onOpen} onClose={onClose} onVersions={onVersions} detail={detail} detailBusy={detailBusy}/>
+    const actions = details.filter(option => value[option.id_field] != null && (!option.when_field || value[option.when_field] === option.when_value))
+    return <div className="pilot-object"><Value value={value}/>
+      {actions.some(option => option.key === 'location_structure') && <p className="pilot-object-hint">Название структуры можно запросить отдельно; ESI может отказать. ID остаётся видимым.</p>}
+      <DetailBlock item={value} actions={actions} onOpen={onOpen} onVersions={onVersions} detail={detail} detailBusy={detailBusy}/>
+    </div>
   }
   return <div className="pilot-object"><Value value={value}/></div>
 }
+function CorporationHistory({ items }) {
+  const rows = useMemo(() => corporationTimeline(items), [items])
+  return <>
+    <p className="pilot-timeline-note">При корректных ID порядок записей — по record_id. Вступление — из ESI; предполагаемый выход вычислен по вступлению в следующую полученную корпорацию, а не передан ESI. История может быть неполной или устареть; последний и неоднозначные переходы неизвестны. Время — часовой пояс браузера.</p>
+    <div className="pilot-records pilot-timeline">{rows.map(({ record, joinedAt, estimatedExitAt }, index) => <details className="pilot-record" key={`${record?.record_id ?? index}-${index}`}>
+      <summary className="pilot-record-head"><span className="record-glyph"><Boxes size={17}/></span><span className="record-heading"><strong>{record?.corporation_name || `Корпорация #${record?.corporation_id ?? '—'}`}</strong>
+        <small className="pilot-timeline-dates"><span>Вступление: {joinedAt ? shortDate(joinedAt) : 'неизвестно'}</span><span>Выход: {estimatedExitAt ? `${shortDate(estimatedExitAt)} · по следующей записи` : 'неизвестно'}</span></small>
+      </span><span className="record-expand">Подробнее <ChevronDown size={16}/></span></summary>
+      <div className="pilot-record-content"><Value value={record}/></div>
+    </details>)}</div>
+  </>
+}
+
+function LevelSquares({ level, target = false }) {
+  const valid = skillLevel(level)
+  const label = target ? 'Целевой уровень' : 'Изученный уровень'
+  return <span className={`skill-level${target ? ' skill-level-target' : ''}`} aria-label={`${label}: ${valid === null ? 'неизвестен' : `${valid} из 5`}`}>
+    <span className="skill-squares" aria-hidden="true">{Array.from({ length: 5 }, (_, index) => <i key={index} className={valid !== null && index < valid ? 'filled' : ''}/>)}</span>
+    <span className="skill-level-label" aria-hidden="true">{valid === null ? '—' : valid}</span>
+  </span>
+}
+
+function SkillsBrowser({ value, names }) {
+  const groups = useMemo(() => groupSkills(value?.skills, names), [value?.skills, names])
+  const [group, setGroup] = useState('')
+  useEffect(() => setGroup(current => groups.some(item => item.id === current) ? current : groups[0]?.id || ''), [groups])
+  const selected = groups.find(item => item.id === group) || groups[0]
+  const number = item => typeof item === 'number' && Number.isFinite(item) ? new Intl.NumberFormat('ru-RU').format(item) : '—'
+  return <div className="skill-browser">
+    <div className="skill-overview"><span>Всего очков навыков <strong>{number(value?.total_sp)}</strong></span><span>Нераспределённые очки <strong>{number(value?.unallocated_sp)}</strong></span></div>
+    <p className="skill-legend"><span className="skill-legend-mark"/> Квадраты показывают изученный уровень. Только навыки из сохранённого снимка ESI; названия и группы могут отсутствовать.</p>
+    {groups.length ? <div className="skill-layout"><nav className="skill-groups" aria-label="Группы навыков">{groups.map(item => <button type="button" key={item.id} className={selected?.id === item.id ? 'active' : ''} aria-pressed={selected?.id === item.id} onClick={() => setGroup(item.id)}><span>{item.name}</span><small>{item.items.length}</small></button>)}</nav>
+      <div className="skill-list"><div className="skill-list-title"><strong>{selected?.name}</strong><span>{selected?.items.length} навыков</span></div>
+        {selected?.items.map(({ item, index, name }) => {
+          const trained = skillLevel(item?.trained_skill_level), active = skillLevel(item?.active_skill_level)
+          return <details className="skill-entry" key={`${item?.skill_id ?? 'unknown'}-${index}`}><summary><span className="skill-entry-name"><strong>{name}</strong>{active !== null && active !== trained && <small>Активный уровень: {active}</small>}</span><LevelSquares level={item?.trained_skill_level}/><ChevronDown size={15}/></summary><div className="skill-entry-details"><Value value={item}/></div></details>
+        })}
+      </div></div> : <div className="pilot-empty"><strong>В снимке нет навыков</strong></div>}
+    <p className="skill-source">Группы: локальный справочник SDE от 25.11.2026; новые навыки могут быть не распознаны.</p>
+  </div>
+}
+
+function SkillQueue({ items, names }) {
+  return <div className="skill-queue"><p className="skill-legend"><span className="skill-legend-mark target"/> Квадраты показывают целевой уровень в очереди, а не уже изученный. Порядок — по позиции ESI.</p>
+    {items.length ? <div className="skill-queue-list">{items.map((item, index) => <details className="skill-entry" key={`${item?.queue_position ?? 'unknown'}-${index}`}><summary>
+      <span className="skill-queue-position">{Number.isInteger(item?.queue_position) && item.queue_position >= 0 ? item.queue_position + 1 : '—'}</span>
+      <span className="skill-entry-name"><strong>{skillName(item, names)}</strong><small>{item?.finish_date ? `Окончание: ${shortDate(item.finish_date)} (время браузера)` : 'Время окончания не указано'}</small></span>
+      <LevelSquares level={item?.finished_level} target/><ChevronDown size={15}/></summary><div className="skill-entry-details"><Value value={item}/></div></details>)}</div> : <div className="pilot-empty"><strong>В сохранённой очереди записей нет</strong></div>}
+  </div>
+}
+
 function PublicPilotData({ id, api, csrf }) {
   const [result, setResult] = useState(null)
   const [kind, setKind] = useState('')
@@ -135,7 +209,7 @@ function PublicPilotData({ id, api, csrf }) {
     {loading && <p className="pilot-public-message"><RefreshCw className="spin" size={15}/> Загружаем сведения…</p>}
     {error && <p className="pilot-public-message" role="alert"><AlertCircle size={15}/> {error}</p>}
     {!loading && result && <><p className="pilot-public-message">{result.status === 'error' ? `Показана старая копия: ${result.last_error || 'обновление недоступно'}.` : 'Получено'} {shortDate(result.last_success)} (время браузера)</p>
-      {kind === 'corporation_history' && Array.isArray(result.items) ? result.items.length ? <RecordList items={result.items}/> : <div className="pilot-empty"><strong>ESI не вернул записей</strong></div> : <div className="pilot-object"><Value value={result.items}/></div>}
+      {kind === 'corporation_history' && Array.isArray(result.items) ? result.items.length ? <CorporationHistory items={result.items}/> : <div className="pilot-empty"><strong>ESI не вернул записей</strong></div> : <div className="pilot-object"><Value value={result.items}/></div>}
     </>}
   </section>
 }
@@ -165,6 +239,7 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
   const dataRequest = useRef(null)
   const [dataRun, setDataRun] = useState(0)
   const [offset, setOffset] = useState(0)
+  const [journalFilter, setJournalFilter] = useState('all')
   const [mail, setMail] = useState(null)
   const [mailBusy, setMailBusy] = useState(false)
   const [activeMailId, setActiveMailId] = useState('')
@@ -178,6 +253,15 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
   const [nameRevision, setNameRevision] = useState(0)
   const namePollCount = useRef(0)
   const [syncBusy, setSyncBusy] = useState(false)
+
+  function invalidateParentRead() {
+    // A detail/mail refusal may mean the viewer lost the parent permission.
+    // Discard any earlier in-flight parent response before rechecking access;
+    // otherwise a delayed success could briefly restore private data.
+    dataRequest.current?.controller.abort(); dataRequest.current = null
+    setDataset(null); setLoading(false)
+    setRevision(v => v + 1); setDataRun(v => v + 1)
+  }
 
   useEffect(() => {
     // Poll only after the previous local read has completed. A fixed interval
@@ -226,26 +310,28 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
     setOffset(0); setMail(null)
   }, [selectedCategory?.id])
   const selected = selectedCategory?.modules.find(m => m.key === moduleKey)
+  const activeFilter = moduleKey === 'journal' ? journalFilter : 'all'
   const canLoad = Boolean(selected && (selected.status === 'ok' || selected.status === 'partial' || (selected.status === 'error' && selected.last_success)))
-  useEffect(() => setDataError(''), [id, category, moduleKey, offset])
+  useEffect(() => setDataError(''), [id, category, moduleKey, offset, activeFilter])
   useEffect(() => () => { dataRequest.current?.controller.abort(); dataRequest.current = null }, [])
   useEffect(() => {
     // One request per selection at a time. If another refresh is requested,
     // finish the in-flight read before checking again rather than aborting a
     // slow read every time the profile changes.
-    const key = `${id}:${category}:${moduleKey}:${offset}`
+    const key = `${id}:${category}:${moduleKey}:${offset}:${activeFilter}`
     let active = dataRequest.current
     if (active && (active.key !== key || active.api !== api || !canLoad)) {
       active.controller.abort(); dataRequest.current = null; active = null
     }
-    setDataset(current => current && current.category === category && current.moduleKey === moduleKey && current.offset === offset && canLoad ? current : null)
+    setDataset(current => current && current.category === category && current.moduleKey === moduleKey && current.offset === offset && current.activeFilter === activeFilter && canLoad ? current : null)
     if (!canLoad || !moduleKey) { setLoading(false); return }
     if (active) { active.dirty = true; return }
     const controller = new AbortController()
     const request = { key, api, controller, dirty: false }
     dataRequest.current = request
     setDataError(''); setLoading(true)
-    api(`/api/pilots/${id}/data/${moduleKey}?offset=${offset}&limit=50`, { signal: controller.signal, onRefusal: status => {
+    const filterQuery = moduleKey === 'journal' ? `&journal_filter=${encodeURIComponent(activeFilter)}` : ''
+    api(`/api/pilots/${id}/data/${moduleKey}?offset=${offset}&limit=50${filterQuery}`, { signal: controller.signal, onRefusal: status => {
       if (!controller.signal.aborted) {
         request.dirty = false
         mailRequest.current?.abort(); detailRequest.current?.abort()
@@ -253,8 +339,9 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
         setDataError(`Ошибка запроса (${status})`)
       }
     } }).then(data => {
-      if (!data || typeof data !== 'object' || !Object.hasOwn(data, 'items')) throw invalidRead()
-      if (!controller.signal.aborted) setDataset({ ...data, category, moduleKey, offset })
+      if (!data || typeof data !== 'object' || !Object.hasOwn(data, 'items') ||
+          (moduleKey === 'journal' && data.items !== null && data.journal_filter !== activeFilter)) throw invalidRead()
+      if (!controller.signal.aborted) setDataset({ ...data, category, moduleKey, offset, activeFilter })
     }).catch(err => {
       if (!controller.signal.aborted) {
         if (!isTemporaryReadError(err)) {
@@ -271,7 +358,7 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
         if (request.dirty) setDataRun(v => v + 1)
       }
     })
-  }, [id, api, category, moduleKey, offset, selected?.status, selected?.last_success, canLoad, screenRevision, nameRevision, dataRun])
+  }, [id, api, category, moduleKey, offset, activeFilter, selected?.status, selected?.last_success, canLoad, screenRevision, nameRevision, dataRun])
 
   useEffect(() => {
     setMail(null); setActiveMailId(''); setDetail(null)
@@ -280,7 +367,7 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
       // Never show late responses after switching the character or module.
       mailRequest.current?.abort(); detailRequest.current?.abort()
     }
-  }, [id, category, moduleKey, offset])
+  }, [id, category, moduleKey, offset, activeFilter])
 
   useEffect(() => {
     // Name lookups run independently on the server. Refresh only after the
@@ -308,7 +395,7 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
       try {
         const value = await api(`/api/pilots/${id}/details/${kind}/${encodeURIComponent(recordId)}/cached`, {
           signal: controller.signal,
-          onRefusal: () => { if (!controller.signal.aborted) { setDetail(null); setDataset(null); setRevision(v => v + 1) } },
+          onRefusal: () => { if (!controller.signal.aborted) { setDetail(null); invalidateParentRead() } },
         })
         if (!controller.signal.aborted) setDetail(current => current?.kind === kind && current.recordId === recordId
           ? { ...current, ...value, kind, recordId, versions: value.version_count ? current.versions : undefined } : current)
@@ -323,15 +410,23 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
     return () => { clearTimeout(timer); controller.abort() }
   }, [api, id, detail?.kind, detail?.recordId, detail?.loading, detail?.error, detail?.refresh_pending, detail?.names_pending, detailPollTick, screenRevision])
 
-  const selectedItems = canLoad && dataset?.category === category && dataset?.moduleKey === moduleKey && dataset?.offset === offset ? dataset.items : null
+  const selectedItems = canLoad && dataset?.category === category && dataset?.moduleKey === moduleKey && dataset?.offset === offset && dataset?.activeFilter === activeFilter ? dataset.items : null
   const initialLoading = loading && selectedItems === null
   const currentNames = { ...(dataset?.names || {}), ...(detail?.names || {}) }
   const showMail = moduleKey === 'mail' && Array.isArray(selectedItems)
+  const showSkills = moduleKey === 'skills' && selectedItems && !Array.isArray(selectedItems) && Array.isArray(selectedItems.skills)
+  const showSkillQueue = moduleKey === 'skillqueue' && Array.isArray(selectedItems)
   const canPage = Array.isArray(selectedItems) && Number.isInteger(dataset?.total)
   const backPage = profile?.pilot?.owned ? 'characters' : 'pilots'
   const label = profile?.pilot?.name || `Пилот #${id}`
   const initials = useMemo(() => label.split(/\s+/).map(x => x[0]).slice(0, 2).join(''), [label])
 
+  function changeJournalFilter(next) {
+    if (next === journalFilter) return
+    // A late response from the previous filter must never appear under the new one.
+    dataRequest.current?.controller.abort(); dataRequest.current = null
+    setDataset(null); setDataError(''); setOffset(0); setJournalFilter(next)
+  }
   async function refresh() {
     setSyncBusy(true)
     try {
@@ -361,7 +456,7 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
     try {
       const value = await api(`/api/pilots/${id}/details/${option.key}/${encodeURIComponent(recordId)}`, {
         method: 'POST', csrf: session.csrf, signal: controller.signal,
-        onRefusal: () => { if (!controller.signal.aborted) { setDetail(null); setDataset(null); setRevision(v => v + 1) } },
+        onRefusal: () => { if (!controller.signal.aborted) { setDetail(null); invalidateParentRead() } },
       })
       if (!controller.signal.aborted) setDetail({ ...value, kind: option.key, recordId })
     } catch (err) {
@@ -379,7 +474,7 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
     try {
       const value = await api(`/api/pilots/${id}/details/${kind}/${encodeURIComponent(recordId)}/versions?offset=${offset}&limit=5`, {
         signal: controller.signal,
-        onRefusal: () => { if (!controller.signal.aborted) { setDetail(null); setDataset(null); setRevision(v => v + 1) } },
+        onRefusal: () => { if (!controller.signal.aborted) { setDetail(null); invalidateParentRead() } },
       })
       if (!controller.signal.aborted) setDetail(current => current?.kind === kind && current.recordId === recordId ? {
         ...current, versions: offset ? [...(current.versions || []), ...value.items] : value.items,
@@ -397,7 +492,7 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
     setMail(null); setActiveMailId(String(item.mail_id)); setMailBusy(true)
     try {
       const value = await api(`/api/pilots/${id}/mail/${item.mail_id}`, { method: 'POST', csrf: session.csrf, signal: controller.signal,
-        onRefusal: () => { if (!controller.signal.aborted) { setMail(null); setDataset(null); setRevision(v => v + 1) } } })
+        onRefusal: () => { if (!controller.signal.aborted) { setMail(null); invalidateParentRead() } } })
       if (!controller.signal.aborted) setMail({ ...value, header: item })
     } catch (err) { if (!controller.signal.aborted) notify(err.message, 'error') }
     finally { if (!controller.signal.aborted) setMailBusy(false) }
@@ -421,6 +516,9 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
         <section className="panel pilot-content"><div className="pilot-panel-top"><div><span className="eyebrow">ЛИЧНЫЕ ДАННЫЕ / {category.replace('pilot_', '').toUpperCase()}</span><h2>{selectedCategory?.label}</h2><p>Снимки ESI · только чтение</p></div><Database size={21}/></div>
           <div className="pilot-module-tabs">{selectedCategory?.modules.map(item => <button key={item.key} className={moduleKey === item.key ? 'active' : ''} onClick={() => { if (moduleKey !== item.key) { setDataset(null); setMail(null); setOffset(0); setModuleKey(item.key) } }}>{item.label}</button>)}</div>
           {selected && <><StateLine module={selected}/>{selected.note && <p className="pilot-note">{selected.note}</p>}
+            {moduleKey === 'journal' && <div className="pilot-journal-filter"><label htmlFor="pilot-journal-filter">Операции журнала</label><select id="pilot-journal-filter" className="input" value={journalFilter} onChange={event => changeJournalFilter(event.target.value)}>
+              <option value="all">Все операции</option><option value="donations">Переводы игроков · player_donation</option><option value="corporate_transfers">Операции с корпорацией</option><option value="bounty">Bounty и связанные операции</option><option value="without_bounty">Без bounty</option>
+            </select><p>Фильтр действует по всему сохранённому архиву, не только по текущей странице. Переводы игроков — только тип player_donation; корпоративные операции — corporation_payment и corporation_account_withdrawal/deposit. Тип записи не устанавливает личность или намерения сторон. Архив ESI может быть неполным.</p></div>}
             {initialLoading && <div className="pilot-empty"><RefreshCw className="spin" size={19}/><span>Загружаем сохранённые сведения…</span></div>}
             {dataError && (selectedItems === null ? <div className="pilot-empty"><AlertCircle size={20}/><strong>Раздел недоступен</strong><p>{dataError}</p></div> : <p className="pilot-refresh-warning" role="status">Не удалось обновить экран: {dataError}. Показан последний полученный снимок.</p>)}
             {!initialLoading && !dataError && !canLoad && <div className="pilot-empty"><LockKeyhole size={21}/><strong>{statusText[selected.status] || 'Данные ещё не получены'}</strong><p>{selected.status === 'waiting' ? 'Фоновая загрузка выполняется постепенно и соблюдает кеш ESI.' : 'Данные не отображаются без действующего разрешения и согласия.'}</p></div>}
@@ -432,7 +530,9 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
               <div className="pilot-mail-view">{mailBusy && activeMailId === String(item.mail_id) ? <span>Загружаем письмо…</span> : mail && String(mail.header?.mail_id) === String(item.mail_id) ? <><strong>{mail.subject || 'Без темы'}</strong><p>{mail.body || 'Нет текста'}</p><details className="mail-source"><summary>Сведения о письме и получателях</summary><Value value={{ ...mail.header, ...mail.metadata }}/></details>{mail.body_source && <details className="mail-source"><summary>Исходный текст EVE (без выполнения HTML)</summary><pre>{mail.body_source}</pre></details>}{mail.truncated && <small>Текст письма сокращён.</small>}</> : <span>Откройте письмо для чтения. Это не отмечает его прочитанным в игре.</span>}</div>
             </details>) : <div className="pilot-empty"><Mail size={21}/><strong>Писем в выборке нет</strong></div>}</div>}
 
-            {moduleKey !== 'wallet' && !showMail && selectedItems !== null && (Array.isArray(selectedItems) ? selectedItems.length ? <RecordList items={selectedItems} details={selected.details || []} onOpen={openDetail} onClose={closeDetail} onVersions={openVersions} detail={detail} detailBusy={detailBusy}/> : <div className="pilot-empty"><Boxes size={21}/><strong>В этой выборке записей нет</strong></div> : <DataObject value={selectedItems} details={selected.details || []} onOpen={openDetail} onClose={closeDetail} onVersions={openVersions} detail={detail} detailBusy={detailBusy}/>)}
+            {showSkills && <SkillsBrowser value={selectedItems} names={currentNames}/>}
+            {showSkillQueue && <SkillQueue items={selectedItems} names={currentNames}/>}
+            {moduleKey !== 'wallet' && !showMail && !showSkills && !showSkillQueue && selectedItems !== null && (Array.isArray(selectedItems) ? selectedItems.length ? <RecordList items={selectedItems} details={selected.details || []} onOpen={openDetail} onClose={closeDetail} onVersions={openVersions} detail={detail} detailBusy={detailBusy} formatEveTitles={moduleKey === 'titles'}/> : <div className="pilot-empty"><Boxes size={21}/><strong>В этой выборке записей нет</strong></div> : <DataObject value={selectedItems} details={selected.details || []} onOpen={openDetail} onClose={closeDetail} onVersions={openVersions} detail={detail} detailBusy={detailBusy}/>)}
             {canPage && <div className="pilot-pagination"><button className="button button-secondary" disabled={offset === 0} onClick={() => setOffset(v => Math.max(0, v - 50))}>Назад</button><span>{dataset.total ? `${offset + 1}–${Math.min(offset + 50, dataset.total)} из ${dataset.total}` : '0 записей'}{!dataset.complete ? ' · выборка неполная' : ''}</span><button className="button button-secondary" disabled={offset + 50 >= dataset.total} onClick={() => setOffset(v => v + 50)}>Дальше</button></div>}
           </>}
         </section></div></NamesProvider>}

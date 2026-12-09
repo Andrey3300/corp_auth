@@ -395,6 +395,9 @@ def get_detail(db: Database, settings: Settings, character_id: int, kind: str,
         # do not silently save the first page as the complete detail.
         if valid:
             valid = single_page_response(headers, result)
+        if valid and kind == 'location_structure':
+            # A 2xx with no usable name is not a successful name lookup.
+            valid = isinstance(result.get('name'), str) and bool(result['name'].strip()) and len(result['name']) <= 200
         if valid and kind in _FLEET_FIELDS:
             records = result if isinstance(result, list) else [result]
             valid = all(all(type(item.get(field)) is expected for field, expected in _FLEET_FIELDS[kind])

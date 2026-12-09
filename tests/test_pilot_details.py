@@ -545,7 +545,7 @@ def test_catalog_documentation_scope_list_matches_oauth():
     text = (Path(__file__).resolve().parents[1] / 'PILOT_ESI_CATALOG.md').read_text(encoding='utf-8')
     listed = text.split('### Scopes для разрешения в EVE Developers', 1)[1].split('```text', 1)[1].split('```', 1)[0]
     assert set(listed.split()) == set(PILOT_SCOPES) | set(MODULE_SCOPES.values())
-    assert len(PILOT_MODULES) == 45 and len(PILOT_DETAILS) == 16
+    assert len(PILOT_MODULES) == 45 and len(PILOT_DETAILS) == 17
     assert len(PILOT_SCOPES) == 36
     assert 'esi-search.search_structures.v1' not in PILOT_SCOPES
     assert 'esi-planets.manage_planets.v1' not in PILOT_SCOPES

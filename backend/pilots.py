@@ -20,6 +20,41 @@ from .sso import ExternalError
 # Public ESI membership may itself be cached; this is not an instant revocation.
 JS_SAFE_INTEGER = 2**53 - 1
 
+# These are ESI ref_type values, not conclusions about who owns either party.
+# Keep the group explicit: new/unknown ESI types remain visible under "all" and
+# "without_bounty" rather than being silently guessed as a transfer or bounty.
+JOURNAL_BOUNTY_TYPES = frozenset({
+    'bounty', 'bounty_prize', 'bounty_prizes', 'bounty_prize_corporation_tax',
+    'bounty_reimbursement', 'bounty_surcharge', 'npc_bounty_security_tax',
+})
+JOURNAL_CORPORATE_TRANSFERS = frozenset({
+    'corporation_payment', 'corporation_account_withdrawal', 'corporation_account_deposit',
+})
+JOURNAL_FILTERS = frozenset({'all', 'donations', 'corporate_transfers', 'bounty', 'without_bounty'})
+
+
+def journal_matches(item, selection: str) -> bool:
+    ref_type = item.get('ref_type') if isinstance(item, dict) else None
+    if not isinstance(ref_type, str):
+        ref_type = None
+    if selection == 'donations':
+        return ref_type == 'player_donation'
+    if selection == 'corporate_transfers':
+        return ref_type in JOURNAL_CORPORATE_TRANSFERS
+    if selection == 'bounty':
+        return ref_type in JOURNAL_BOUNTY_TYPES
+    if selection == 'without_bounty':
+        return ref_type not in JOURNAL_BOUNTY_TYPES
+    return selection == 'all'
+
+
+def queue_in_position_order(data: list) -> list:
+    """Sort the entire saved queue before pagination; preserve ambiguous ties."""
+    def position(item):
+        value = item.get('queue_position') if isinstance(item, dict) else None
+        return (0, value) if type(value) is int and value >= 0 else (1, 0)
+    return sorted(data, key=position)  # Python's sort is stable for equal/missing positions.
+
 
 def browser_numbers(value):
     # ESI IDs are int64; JSON numbers above 2**53-1 silently lose digits in JS.
@@ -227,8 +262,10 @@ def authorize_module(db: Database, settings: Settings, principal: Principal, cha
 
 
 def module_data(db: Database, settings: Settings, principal: Principal, char_id: int,
-                module_name: str, offset: int, limit: int) -> dict:
+                module_name: str, offset: int, limit: int, journal_filter: str = 'all') -> dict:
     module, _context = authorize_module(db, settings, principal, char_id, module_name)
+    if journal_filter not in JOURNAL_FILTERS or (module_name != 'journal' and journal_filter != 'all'):
+        raise HTTPException(400, 'Неизвестный фильтр журнала')
     with db.connection() as conn:
         row = conn.execute('SELECT * FROM pilot_snapshots WHERE character_id=? AND module=?', (char_id, module_name)).fetchone()
     if not row or not row['data_encrypted'] or row['status'] == 'forbidden':
@@ -238,17 +275,38 @@ def module_data(db: Database, settings: Settings, principal: Principal, char_id:
         if module_name in HISTORY_IDENTITIES:
             migrate_legacy_history(db, settings, char_id, module)
             with db.connection() as conn:
-                total = conn.execute('SELECT COUNT(*) AS n FROM pilot_history WHERE character_id=? AND module=?',
-                                     (char_id, module_name)).fetchone()['n']
-                records = conn.execute('''SELECT data_encrypted FROM pilot_history WHERE character_id=? AND module=?
-                                          ORDER BY sort_key DESC,record_id DESC LIMIT ? OFFSET ?''',
-                                       (char_id, module_name, limit, offset)).fetchall()
-            result = [decrypt_json(settings, item['data_encrypted']) for item in records]
+                if module_name == 'journal' and journal_filter != 'all':
+                    # ref_type is encrypted. Stream the ENTIRE saved archive in
+                    # stable order and apply the filter before offset/limit.
+                    # Do not add a plaintext type index or persist derived tags.
+                    # The caller holds the per-character snapshot lock; count and
+                    # page therefore describe the same local snapshot. This can
+                    # take longer as an archive grows and never contacts ESI.
+                    total, result = 0, []
+                    records = conn.execute('''SELECT data_encrypted FROM pilot_history
+                                              WHERE character_id=? AND module=?
+                                              ORDER BY sort_key DESC,record_id DESC''', (char_id, module_name))
+                    for record in records:
+                        item = decrypt_json(settings, record['data_encrypted'])
+                        if journal_matches(item, journal_filter):
+                            if offset <= total < offset + limit:
+                                result.append(item)
+                            total += 1
+                else:
+                    total = conn.execute('SELECT COUNT(*) AS n FROM pilot_history WHERE character_id=? AND module=?',
+                                         (char_id, module_name)).fetchone()['n']
+                    records = conn.execute('''SELECT data_encrypted FROM pilot_history WHERE character_id=? AND module=?
+                                              ORDER BY sort_key DESC,record_id DESC LIMIT ? OFFSET ?''',
+                                           (char_id, module_name, limit, offset)).fetchall()
+                    result = [decrypt_json(settings, item['data_encrypted']) for item in records]
         else:
             data = decrypt_json(settings, row['data_encrypted'])
+            if module_name == 'skillqueue' and isinstance(data, list):
+                data = queue_in_position_order(data)
             total = len(data) if isinstance(data, list) else None
             result = data[offset:offset + limit] if isinstance(data, list) else data
     except ExternalError as exc:
         raise HTTPException(503, exc.message) from exc
     return {'items': browser_numbers(result), 'total': total, 'offset': offset, 'complete': bool(row['complete']),
-            'status': row['status'], 'last_success': row['last_success'], 'last_error': row['last_error']}
+            'status': row['status'], 'last_success': row['last_success'], 'last_error': row['last_error'],
+            **({'journal_filter': journal_filter} if module_name == 'journal' else {})}

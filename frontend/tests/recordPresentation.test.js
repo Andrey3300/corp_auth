@@ -10,6 +10,14 @@ test('asset and skill summaries use resolved names but retain safe fallback', ()
   assert.equal(resolvedName('item_id', 999, { 'item_id:999': 'must not be used' }), '')
 })
 
+test('EVE title formatting is only interpreted in the corporate titles section', () => {
+  const item = { name: '<color=0xffffffff><b>Main</color>' }
+  assert.equal(recordTitle(item, 0), item.name)
+  assert.equal(recordTitle(item, 0, {}, true), 'Main')
+  assert.equal(recordTitle({ title: '<b>A contract name</b>' }, 0), '<b>A contract name</b>')
+  assert.equal(recordTitle({ name: '<script>bad()</script><b>Title</b>' }, 0, {}, true), '<script>bad()</script>Title')
+})
+
 test('record metadata is readable and never substitutes an unknown location', () => {
   assert.equal(recordMeta({ quantity: 15, location_type: 'station', location_id: 6001 }, { 'location_id:6001': 'Станция' }), '15 шт. · Станция')
   assert.equal(recordMeta({ quantity: 2, location_id: 999 }, {}), '2 шт.')
