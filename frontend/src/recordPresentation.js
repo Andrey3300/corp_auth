@@ -1,6 +1,8 @@
 // Names are supplied by the server only for IDs in an authorized snapshot.
 // Keep unknown IDs visible as IDs; never invent a name for unresolved data.
 import { plainEveTitle } from './pilotPresentation.js'
+import { formatMoney } from './moneyPresentation.js'
+import { SKINR_COMPONENT_NAMES } from './pilotdata/skinrCatalog.js'
 
 const NAME_FIELDS = new Set([
   'type_id', 'skill_id', 'ship_type_id', 'product_type_id', 'blueprint_type_id',
@@ -22,6 +24,10 @@ const TYPES = {
   corporation_account_deposit: 'Взнос в кошелёк корпорации',
   corporation_account_withdrawal: 'Вывод из кошелька корпорации',
 }
+const STANDING_TYPES = { faction: 'Фракция', npc_corp: 'Корпорация NPC', agent: 'Агент' }
+const COMPONENT_TYPES = { nanocoating: 'Нанопокрытие', pattern: 'Узор', metallic: 'Металлик' }
+const countFormat = new Intl.NumberFormat('ru-RU')
+
 export function resolvedName(field, value, names = {}) {
   if (!NAME_FIELDS.has(field) || (typeof value !== 'number' && typeof value !== 'string')) return ''
   return typeof names[`${field}:${value}`] === 'string' ? names[`${field}:${value}`] : ''
@@ -40,8 +46,72 @@ export function readableType(value) {
 function text(value) {
   return typeof value === 'string' && value.trim() && value.trim() !== '-' ? value.trim() : ''
 }
-export function recordTitle(item, index, names = {}, formatEveTitle = false) {
+function identifier(value) {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? String(value) : ''
+  return typeof value === 'string' && /^[1-9]\d{0,18}$/.test(value) ? value : ''
+}
+function catalogName(catalog, value) {
+  const id = identifier(value)
+  return id && catalog && Object.hasOwn(catalog, id) && typeof catalog[id] === 'string' ? catalog[id] : ''
+}
+export function skinrName(value) {
+  return catalogName(SKINR_COMPONENT_NAMES, value)
+}
+export function skinrType(value) {
+  if (typeof value !== 'string' || !value) return 'Тип не указан'
+  return COMPONENT_TYPES[value] || `Тип: ${value}`
+}
+export function skinrRuns(runs) {
+  if (!runs || typeof runs !== 'object' || Array.isArray(runs)) return 'не указаны'
+  const remaining = Number.isSafeInteger(runs.remaining) && runs.remaining >= 0 ? runs.remaining : null
+  if (runs.unlimited === true) return remaining === null ? 'не ограничены' : `не ограничены; остаток по ESI: ${countFormat.format(remaining)}`
+  return remaining === null ? 'не указаны' : countFormat.format(remaining)
+}
+export function blueprintQuantity(value) {
+  if (value === -1) return '1 оригинал'
+  if (value === -2) return '1 копия'
+  if (Number.isSafeInteger(value) && value > 0) return `${countFormat.format(value)} шт. (стопка)`
+  return Number.isSafeInteger(value) ? `Неизвестный код ESI: ${value}` : 'Не указано'
+}
+export function blueprintRuns(item) {
+  const runs = item?.runs
+  if (runs === -1) {
+    if (item?.quantity === -1) return 'Не ограничены'
+    if (item?.quantity === -2) return 'Неизвестно (противоречивый код ESI -1)'
+    // Stacks may also contain ancient relics; -1 alone is not proof of an
+    // indefinitely usable original when the quantity/type is ambiguous.
+    return 'Неизвестно (код ESI -1)'
+  }
+  if (Number.isSafeInteger(runs) && runs >= 0) return item?.quantity === -1
+    ? `${countFormat.format(runs)} (по ESI; противоречит коду оригинала)` : countFormat.format(runs)
+  return Number.isSafeInteger(runs) ? `Неизвестный код ESI: ${runs}` : 'Не указаны'
+}
+export function standingType(value) {
+  return Object.hasOwn(STANDING_TYPES, value) ? STANDING_TYPES[value] : 'Неизвестный тип'
+}
+export function standingName(item, catalog = {}) {
+  const kind = item?.from_type
+  return typeof kind === 'string' && Object.hasOwn(STANDING_TYPES, kind) ? catalogName(catalog?.[kind], item?.from_id) : ''
+}
+export function standingTitle(item, catalog = {}) {
+  const id = identifier(item?.from_id)
+  return standingName(item, catalog) || (id ? `${standingType(item?.from_type)} #${id}` : 'Неизвестный источник отношения')
+}
+export function standingValue(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? String(value) : 'не указано'
+}
+function contractParty(item, field, label, names) {
+  const id = identifier(item?.[field])
+  return id ? resolvedName(field, item[field], names) || `${label} #${id}` : `${label}: не указан`
+}
+export function recordTitle(item, index, names = {}, formatEveTitle = false, kind = '', catalog = {}) {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return `Запись ${index + 1}`
+  if (kind === 'contracts') return `${contractParty(item, 'issuer_id', 'Издатель', names)} - ${contractParty(item, 'assignee_id', 'Получатель', names)}`
+  if (kind === 'standings') return standingTitle(item, catalog)
+  if (kind === 'skinr_components') {
+    const id = identifier(item.component_id)
+    return skinrName(item.component_id) || (id ? `Неизвестный компонент SKINR #${id}` : 'Неизвестный компонент SKINR')
+  }
   const typeField = ['type_id', 'skill_id', 'ship_type_id', 'product_type_id', 'implant_type_id', 'blueprint_type_id']
     .find(field => item[field] !== undefined && item[field] !== null)
   const typeName = typeField && (text(item.type_name) || resolvedName(typeField, item[typeField], names))
@@ -60,12 +130,17 @@ export function recordTitle(item, index, names = {}, formatEveTitle = false) {
     text(item.description) || readableType(item.ref_type) || text(item.note) ||
     (typeField ? `Тип #${item[typeField]}` : entityName || (entity ? `${entity[1]} #${item[entity[0]]}` : `Запись ${index + 1}`))
 }
-export function recordMeta(item, names = {}) {
+export function recordMeta(item, names = {}, kind = '') {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return ''
+  if (kind === 'standings') return `${standingType(item.from_type)} · Отношение в снимке: ${standingValue(item.standing)}`
+  if (kind === 'skinr_components') return `${skinrType(item.type)} · Циклы: ${skinrRuns(item.runs)}`
   const parts = []
-  if (typeof item.quantity === 'number') parts.push(`${new Intl.NumberFormat('ru-RU').format(item.quantity)} шт.`)
-  if (item.amount !== undefined && Number.isFinite(Number(item.amount)))
-    parts.push(`${new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 }).format(Number(item.amount))} ISK`)
+  if (kind === 'blueprints') {
+    parts.push(blueprintQuantity(item.quantity), `Циклы: ${blueprintRuns(item)}`)
+  } else if (typeof item.quantity === 'number') parts.push(`${countFormat.format(item.quantity)} шт.`)
+  const amount = formatMoney(item.amount)
+  if (amount !== '—') parts.push(`${amount} ISK`)
+  if (kind === 'contracts' && text(item.title)) parts.push(text(item.title))
   const place = (resolvableField('location_id', item) ? resolvedName('location_id', item.location_id, names) : '') || resolvedName('solar_system_id', item.solar_system_id, names)
   if (place) parts.push(place)
   const when = item.date || item.timestamp || item.date_issued || item.start_date

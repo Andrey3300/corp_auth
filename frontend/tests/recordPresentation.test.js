@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { recordTitle, recordMeta, readableType, resolvableField, resolvedName } from '../src/recordPresentation.js'
+import { blueprintQuantity, blueprintRuns, recordTitle, recordMeta, readableType, resolvableField, resolvedName, skinrName, skinrRuns, skinrType, standingName, standingTitle, standingType, standingValue } from '../src/recordPresentation.js'
+import { STANDING_NAMES } from '../src/pilotdata/standingCatalog.js'
 
 test('asset and skill summaries use resolved names but retain safe fallback', () => {
   assert.equal(recordTitle({ type_id: 34, item_id: 999 }, 0, { 'type_id:34': 'Тритан' }), 'Тритан')
@@ -36,4 +37,69 @@ test('entity summaries prefer verified names and keep meaningful ID fallback', (
   assert.equal(recordTitle({ recipient_type: 'mailing_list', recipient_id: 777 }, 0, { 'recipient_id:777': 'Pilot' }), 'Получатель #777')
   assert.equal(resolvableField('recipient_id', { recipient_type: 'mailing_list' }), false)
   assert.equal(resolvableField('recipient_id', { recipient_type: 'character' }), true)
+})
+
+test('blueprint sentinels are not negative quantities and runs are not invented', () => {
+  assert.equal(blueprintQuantity(-1), '1 оригинал')
+  assert.equal(blueprintQuantity(-2), '1 копия')
+  assert.match(blueprintQuantity(1000), /1.*000 шт\. \(стопка\)/)
+  assert.equal(blueprintQuantity(-3), 'Неизвестный код ESI: -3')
+  assert.equal(blueprintQuantity(null), 'Не указано')
+  assert.equal(blueprintRuns({ quantity: -1, runs: -1 }), 'Не ограничены')
+  assert.equal(blueprintRuns({ quantity: -2, runs: 17 }), '17')
+  assert.equal(blueprintRuns({ quantity: -2, runs: 0 }), '0')
+  assert.match(blueprintRuns({ quantity: -2, runs: -1 }), /Неизвестно.*противоречивый код ESI -1/)
+  assert.match(blueprintRuns({ quantity: 4, runs: -1 }), /Неизвестно.*код ESI -1/)
+  assert.match(blueprintRuns({ quantity: -3, runs: -1 }), /Неизвестно.*код ESI -1/)
+  assert.match(blueprintRuns({ quantity: -1, runs: 7 }), /7.*противоречит/)
+  assert.equal(blueprintRuns({ quantity: -2 }), 'Не указаны')
+  assert.match(recordMeta({ quantity: -1, runs: -1 }, {}, 'blueprints'), /1 оригинал · Циклы: Не ограничены/)
+  assert.match(recordMeta({ quantity: -2, runs: 7 }, {}, 'blueprints'), /1 копия · Циклы: 7/)
+  assert.doesNotMatch(recordMeta({ quantity: -2, runs: 7 }, {}, 'blueprints'), /-2 шт/)
+  assert.equal(recordMeta({ quantity: -2 }), '-2 шт.') // not a blueprint in a different module
+  assert.equal(recordMeta({ amount: 2979000 }), '2.979.000 ISK')
+})
+
+test('SKINR uses component IDs from its own SDE and only observed runs', () => {
+  assert.equal(skinrName(140), 'Flaylock Steel')
+  assert.equal(recordTitle({ component_id: 140, type: 'nanocoating' }, 0, { 'type_id:140': 'wrong type' }, false, 'skinr_components'), 'Flaylock Steel')
+  assert.equal(recordTitle({ component_id: 987654321 }, 0, {}, false, 'skinr_components'), 'Неизвестный компонент SKINR #987654321')
+  assert.equal(recordTitle({ component_id: null }, 0, {}, false, 'skinr_components'), 'Неизвестный компонент SKINR')
+  assert.equal(skinrType('nanocoating'), 'Нанопокрытие')
+  assert.equal(skinrType('future_type'), 'Тип: future_type')
+  assert.equal(skinrRuns({ unlimited: true }), 'не ограничены')
+  assert.equal(skinrRuns({ remaining: 13 }), '13')
+  assert.equal(skinrRuns({ unlimited: false, remaining: 0 }), '0')
+  assert.equal(skinrRuns({ unlimited: false }), 'не указаны')
+  assert.equal(skinrRuns({ remaining: -1 }), 'не указаны')
+  assert.equal(skinrRuns(null), 'не указаны')
+  assert.match(skinrRuns({ unlimited: true, remaining: 3 }), /остаток по ESI: 3/)
+  assert.equal(recordMeta({ type: 'nanocoating', runs: { unlimited: true } }, {}, 'skinr_components'), 'Нанопокрытие · Циклы: не ограничены')
+})
+
+test('standings use a type-matched offline NPC index, not a made-up change', () => {
+  const faction = { from_type: 'faction', from_id: 500002, standing: -1.183586514 }
+  const corp = { from_type: 'npc_corp', from_id: 1000061, standing: 0 }
+  const agent = { from_type: 'agent', from_id: 3009841, standing: 0.1 }
+  assert.equal(standingName(faction, STANDING_NAMES), 'Minmatar Republic')
+  assert.equal(standingName(corp, STANDING_NAMES), 'Freedom Extension')
+  assert.equal(standingName(agent, STANDING_NAMES), 'Pausent Ansin')
+  assert.equal(standingName({ ...faction, from_type: 'agent' }, STANDING_NAMES), '')
+  assert.equal(standingName({ ...agent, from_type: 'unknown' }, STANDING_NAMES), '')
+  assert.equal(standingTitle({ from_type: 'agent', from_id: 999999999 }, STANDING_NAMES), 'Агент #999999999')
+  assert.equal(standingTitle({ from_type: 'unknown', from_id: 500002 }, STANDING_NAMES), 'Неизвестный тип #500002')
+  assert.equal(standingType('npc_corp'), 'Корпорация NPC')
+  assert.equal(standingValue(-1.183586514), '-1.183586514')
+  assert.equal(standingValue(null), 'не указано')
+  assert.equal(recordMeta(faction, {}, 'standings'), 'Фракция · Отношение в снимке: -1.183586514')
+})
+
+test('personal contract heading uses issuer and assignee without inventing a recipient', () => {
+  const item = { issuer_id: 111, assignee_id: 222, title: 'Real title' }
+  const names = { 'issuer_id:111': 'Francisk Palmen', 'assignee_id:222': 'Sara Con0r' }
+  assert.equal(recordTitle(item, 0, names, false, 'contracts'), 'Francisk Palmen - Sara Con0r')
+  assert.equal(recordTitle(item, 0, {}, false, 'contracts'), 'Издатель #111 - Получатель #222')
+  assert.equal(recordTitle({ issuer_id: 111, assignee_id: 0, acceptor_id: 222 }, 0, names, false, 'contracts'), 'Francisk Palmen - Получатель: не указан')
+  assert.equal(recordTitle({ contract_id: 8 }, 0, {}, false, 'contracts'), 'Издатель: не указан - Получатель: не указан')
+  assert.match(recordMeta(item, names, 'contracts'), /Real title/)
 })

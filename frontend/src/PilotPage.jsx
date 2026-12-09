@@ -1,8 +1,9 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertCircle, ArrowLeft, Boxes, CheckCircle2, ChevronDown, ChevronRight, Clock3, Database, LockKeyhole, Mail, RefreshCw, ShieldCheck, Wallet } from 'lucide-react'
-import { readableType, recordMeta, recordTitle, resolvableField, resolvedName } from './recordPresentation'
+import { blueprintQuantity, blueprintRuns, readableType, recordMeta, recordTitle, resolvableField, resolvedName, skinrName, skinrRuns, skinrType, standingName, standingType } from './recordPresentation'
 import { corporationTimeline, plainEveTitle, shipNamePresentation } from './pilotPresentation'
-import { groupSkills, skillLevel, skillName } from './skillPresentation'
+import { groupSkills, levelSquareStates, queueTargetLevel, queuedSkillLevel, queuedTargetsByRow, skillLevel, skillName, trainedLevels } from './skillPresentation'
+import { formatMoney, isMoneyField } from './moneyPresentation'
 import { isTemporaryReadError } from './workspaceData'
 
 const FIELD_LABELS = {
@@ -25,6 +26,9 @@ const FIELD_LABELS = {
   last_login: 'Последний вход', last_logout: 'Последний выход', roles: 'Роли', titles: 'Звания',
   order_id: 'ID ордера', volume_total: 'Объём', volume_remain: 'Осталось', issued: 'Размещён',
   job_id: 'ID работы', activity_id: 'ID деятельности', runs: 'Количество циклов',
+  material_efficiency: 'Эффективность материала', time_efficiency: 'Эффективность времени',
+  component_id: 'Компонент SKINR', unlimited: 'Без ограничений', remaining: 'Осталось',
+  from_id: 'Источник отношения', from_type: 'Тип источника',
   facility_id: 'ID комплекса', product_type_id: 'ID продукта', end_date: 'Завершение',
   loyalty_points: 'Очки лояльности', corporation_id: 'Корпорация', corporation_name: 'Название корпорации',
   record_id: 'ID записи', is_deleted: 'Отметка ESI об удалении',
@@ -47,8 +51,10 @@ const scalar = value => {
   if (typeof value === 'boolean') return value ? 'Да' : 'Нет'
   return String(value)
 }
-const formatAmount = value => Number.isFinite(Number(value))
-  ? `${new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 }).format(Number(value))} ISK` : '—'
+const formatAmount = value => {
+  const formatted = formatMoney(value)
+  return formatted === '—' ? formatted : `${formatted} ISK`
+}
 
 const NamesContext = createContext({})
 const TitlesContext = createContext(false)
@@ -66,12 +72,31 @@ function NestedArray({ items, field }) {
     <div className="pilot-nested-item" key={index}><Value value={item} field={field === 'implants' ? 'implant_type_id' : field}/></div>)}
     {visible < items.length && <button className="text-link" type="button" onClick={() => setVisible(v => v + 20)}>Показать ещё · {items.length - visible}</button>}</div>
 }
-export function Value({ value, field = '', resolveField = true }) {
+function RecordField({ record, field, kind, catalog }) {
+  const value = record[field]
+  if (kind === 'blueprints' && field === 'quantity') return <span className="pilot-value">{blueprintQuantity(value)}{(value === -1 || value === -2) && <small className="resolved-id"> (код ESI: {value})</small>}</span>
+  if (kind === 'blueprints' && field === 'runs') return <span className="pilot-value">{blueprintRuns(record)}{value === -1 && record.quantity === -1 && <small className="resolved-id"> (код ESI: -1)</small>}</span>
+  if (kind === 'skinr_components' && field === 'component_id') {
+    const name = skinrName(value)
+    return <span className="pilot-value">{name || 'Неизвестный компонент SKINR'} <small className="resolved-id">#{scalar(value)}</small></span>
+  }
+  if (kind === 'skinr_components' && field === 'type') return <span className="pilot-value">{skinrType(value)}{typeof value === 'string' && <small className="resolved-id"> ({value})</small>}</span>
+  if (kind === 'skinr_components' && field === 'runs') return <div className="pilot-value">{skinrRuns(value)}
+    {value && typeof value === 'object' && <details className="pilot-raw"><summary>Поля ESI</summary><Value value={value}/></details>}
+  </div>
+  if (kind === 'standings' && field === 'from_id') {
+    const name = standingName(record, catalog)
+    return <span className="pilot-value">{name || 'Неизвестный источник'} <small className="resolved-id">#{scalar(value)}</small></span>
+  }
+  if (kind === 'standings' && field === 'from_type') return <span className="pilot-value">{standingType(value)}{typeof value === 'string' && <small className="resolved-id"> ({value})</small>}</span>
+  return <Value value={value} field={field} resolveField={resolvableField(field, record)}/>
+}
+export function Value({ value, field = '', resolveField = true, recordKind = '', catalog = {} }) {
   const names = useContext(NamesContext)
   const formatEveTitle = useContext(TitlesContext)
   if (Array.isArray(value)) return <NestedArray items={value} field={field}/>
-  if (value && typeof value === 'object') return <dl className="pilot-fields">{Object.entries(value).map(([key, item]) =>
-    <div key={key}><dt>{prettyKey(key)}</dt><dd><Value value={item} field={key} resolveField={resolvableField(key, value)}/></dd></div>)}</dl>
+  if (value && typeof value === 'object') return <dl className="pilot-fields">{Object.entries(value).map(([key]) =>
+    <div key={key}><dt>{prettyKey(key)}</dt><dd><RecordField record={value} field={key} kind={recordKind} catalog={catalog}/></dd></div>)}</dl>
   const name = resolveField ? resolvedName(field, value, names) : ''
   if (name) return <span className="pilot-value">{name} <small className="resolved-id">#{String(value)}</small></span>
   if (field === 'ship_name' && typeof value === 'string') {
@@ -83,11 +108,12 @@ export function Value({ value, field = '', resolveField = true }) {
     const displayed = plainEveTitle(value)
     if (displayed !== value) return <div className="pilot-value">{displayed || '—'}<details className="pilot-raw"><summary>Исходный текст ESI</summary><code>{value}</code></details></div>
   }
-  return <span className="pilot-value">{field === 'ref_type' ? readableType(value) : scalar(value)}</span>
+  const monetary = isMoneyField(field) ? formatMoney(value) : '—'
+  return <span className="pilot-value">{field === 'ref_type' ? readableType(value) : monetary !== '—' ? monetary : scalar(value)}</span>
 }
-function DetailBlock({ item, actions, onOpen, onVersions, detail, detailBusy }) {
+function DetailBlock({ item, actions, onOpen, onVersions, detail, detailBusy, top = false }) {
   const shown = actions.find(option => detail?.kind === option.key && detail.recordId === String(item[option.id_field]))
-  return <>{actions.length > 0 && <div className="pilot-detail-actions">{actions.map(option => <button type="button" key={option.key} disabled={detailBusy || option.available === false} title={option.available === false ? 'Владелец должен заново подтвердить дополнительное разрешение ESI' : undefined} onClick={() => onOpen(item, option)}>{option.label}{option.available === false ? ' · нет разрешения' : ''}</button>)}</div>}
+  return <>{actions.length > 0 && <div className={`pilot-detail-actions${top ? ' pilot-detail-actions-top' : ''}`}>{actions.map(option => <button type="button" key={option.key} disabled={detailBusy || option.available === false} title={option.available === false ? 'Владелец должен заново подтвердить дополнительное разрешение ESI' : undefined} onClick={() => onOpen(item, option)}>{option.label}{option.available === false ? ' · нет разрешения' : ''}</button>)}</div>}
     {shown && <div className="pilot-detail"><strong>{shown.label}</strong>{detail.loading ? <p>Загружаем подробности…</p> : detail.error ? <p>{detail.error}</p> : <>
       {detail.last_success && <small>Получено: {shortDate(detail.last_success)} (время браузера)</small>}
       {detail.last_error && <p>{detail.last_error}</p>}
@@ -100,20 +126,21 @@ function DetailBlock({ item, actions, onOpen, onVersions, detail, detailBusy }) 
       </div>}</>}
     </div>}</>
 }
-export function RecordList({ items, details = [], onOpen, onClose, onVersions, detail, detailBusy, formatEveTitles = false }) {
+export function RecordList({ items, details = [], onOpen, onClose, onVersions, detail, detailBusy, formatEveTitles = false, recordKind = '', catalog = {} }) {
   const names = useContext(NamesContext)
   return <TitlesContext.Provider value={formatEveTitles}><div className="pilot-records">{items.map((item, index) => {
     const object = item && typeof item === 'object' && !Array.isArray(item) ? item : null
-    const title = recordTitle(item, index, names, formatEveTitles)
-    const meta = recordMeta(item, names)
+    const title = recordTitle(item, index, names, formatEveTitles, recordKind, catalog)
+    const meta = recordMeta(item, names, recordKind)
     const actions = object ? details.filter(option => item[option.id_field] != null && (!option.when_field || item[option.when_field] === option.when_value)) : []
     const shown = actions.find(option => detail?.kind === option.key && detail.recordId === String(item[option.id_field]))
+    const detailBlock = <DetailBlock item={item} actions={actions} onOpen={onOpen} onVersions={onVersions} detail={detail} detailBusy={detailBusy} top={recordKind === 'contracts'}/>
     return <details className="pilot-record" key={`${item?.id ?? item?.item_id ?? item?.transaction_id ?? item?.contact_id ?? index}-${index}`} onToggle={event => {
       if (!event.currentTarget.open && shown) onClose?.()
     }}>
       <summary className="pilot-record-head"><span className="record-glyph"><Boxes size={17}/></span><span className="record-heading"><strong>{title}</strong>{meta && <small>{meta}</small>}</span><span className="record-expand">Подробнее <ChevronDown size={16}/></span></summary>
-      <div className="pilot-record-content"><Value value={item}/>
-        <DetailBlock item={item} actions={actions} onOpen={onOpen} onVersions={onVersions} detail={detail} detailBusy={detailBusy}/>
+      <div className="pilot-record-content">{recordKind === 'contracts' && detailBlock}<Value value={item} recordKind={recordKind} catalog={catalog}/>
+        {recordKind !== 'contracts' && detailBlock}
       </div>
     </details>
   })}</div></TitlesContext.Provider>
@@ -134,6 +161,30 @@ function DataObject({ value, details, onOpen, onClose, onVersions, detail, detai
   }
   return <div className="pilot-object"><Value value={value}/></div>
 }
+function SkinrComponents({ value }) {
+  const [visible, setVisible] = useState(50)
+  const other = Object.fromEntries(Object.entries(value).filter(([key]) => key !== 'licenses'))
+  return <>
+    <p className="pilot-note">Названия компонентов — из локального справочника SDE от 07.12.2026. Новые или отсутствующие в нём ID остаются неизвестными; циклы показаны по снимку ESI.</p>
+    {Object.keys(other).length > 0 && <div className="pilot-object"><Value value={other}/></div>}
+    {value.licenses.length ? <><RecordList items={value.licenses.slice(0, visible)} recordKind="skinr_components"/>
+      {visible < value.licenses.length && <button className="text-link pilot-more" type="button" onClick={() => setVisible(v => v + 50)}>Показать ещё · {value.licenses.length - visible}</button>}</> :
+      <div className="pilot-empty"><Boxes size={21}/><strong>В этой выборке компонентов нет</strong></div>}
+  </>
+}
+function Standings({ items }) {
+  const [catalog, setCatalog] = useState(null)
+  useEffect(() => {
+    // This chunk is a public, static reference index; no snapshot IDs leave the browser.
+    let active = true
+    import('./pilotdata/standingCatalog.js').then(module => { if (active) setCatalog(module.STANDING_NAMES) }).catch(() => {})
+    return () => { active = false }
+  }, [])
+  return <>
+    <p className="pilot-note">Это значения из последнего доступного снимка ESI, а не история изменений. Названия NPC — из локального справочника SDE от 07.12.2026; неизвестные ID не угадываются.</p>
+    {items.length ? <RecordList items={items} recordKind="standings" catalog={catalog || {}}/> : <div className="pilot-empty"><Boxes size={21}/><strong>В этой выборке отношений нет</strong></div>}
+  </>
+}
 function CorporationHistory({ items }) {
   const rows = useMemo(() => corporationTimeline(items), [items])
   return <>
@@ -147,12 +198,16 @@ function CorporationHistory({ items }) {
   </>
 }
 
-function LevelSquares({ level, target = false }) {
-  const valid = skillLevel(level)
-  const label = target ? 'Целевой уровень' : 'Изученный уровень'
-  return <span className={`skill-level${target ? ' skill-level-target' : ''}`} aria-label={`${label}: ${valid === null ? 'неизвестен' : `${valid} из 5`}`}>
-    <span className="skill-squares" aria-hidden="true">{Array.from({ length: 5 }, (_, index) => <i key={index} className={valid !== null && index < valid ? 'filled' : ''}/>)}</span>
-    <span className="skill-level-label" aria-hidden="true">{valid === null ? '—' : valid}</span>
+function LevelSquares({ level, target = null, queue = false, observedTargets = [] }) {
+  const learned = skillLevel(level), goal = queue ? queueTargetLevel(target) : null
+  const learnedText = learned === null ? 'неизвестен' : `${learned} из 5`
+  const goalText = goal === null ? 'неизвестен' : `${goal} из 5`
+  const displayed = queue ? goal : learned
+  const earlier = [...new Set(observedTargets.map(queueTargetLevel))].filter(value => value !== null && value !== goal && (learned === null || value > learned)).sort((a, b) => a - b)
+  const label = `Изученный уровень: ${learnedText}${queue ? `; цель очереди: ${goalText}${earlier.length ? `; другие цели очереди на странице: ${earlier.join(', ')}` : ''}` : ''}`
+  return <span className={`skill-level${queue ? ' skill-level-target' : ''}`} role="img" aria-label={label}>
+    <span className="skill-squares" aria-hidden="true">{levelSquareStates(learned, goal, observedTargets).map((state, index) => <i key={index} className={state}/>)}</span>
+    <span className="skill-level-label" aria-hidden="true">{displayed === null ? '—' : displayed}</span>
   </span>
 }
 
@@ -176,12 +231,19 @@ function SkillsBrowser({ value, names }) {
   </div>
 }
 
-function SkillQueue({ items, names }) {
-  return <div className="skill-queue"><p className="skill-legend"><span className="skill-legend-mark target"/> Квадраты показывают целевой уровень в очереди, а не уже изученный. Порядок — по позиции ESI.</p>
+function SkillQueue({ items, names, training }) {
+  const levels = useMemo(() => trainedLevels(training?.skills), [training?.skills])
+  const observedTargets = useMemo(() => queuedTargetsByRow(items), [items])
+  return <div className="skill-queue">
+    <p className="skill-legend"><span className="skill-legend-mark"/> Заполненный квадрат — изучено по отдельному снимку навыков.</p>
+    <p className="skill-legend"><span className="skill-legend-mark target"/> Пустой квадрат с рамкой — уровень из этой или предыдущих строк очереди на странице. Другие уровни не предполагаются; порядок — по позиции ESI.</p>
+    <p className="skill-source">{training
+      ? `Снимок изученных навыков: ${training.last_success ? `${shortDate(training.last_success)} (время браузера)` : 'время не указано'}${training.status === 'partial' ? ' · неполный' : training.status === 'error' ? ' · последняя сохранённая копия, ошибка обновления' : ''}${training.readError ? ' · не удалось повторно проверить' : ''}. Снимки очереди и навыков могут отличаться по времени; отсутствующий уровень неизвестен.`
+      : 'Изученные уровни неизвестны: отдельный снимок навыков или его разрешение недоступны. Цель очереди не считается изученной.'}</p>
     {items.length ? <div className="skill-queue-list">{items.map((item, index) => <details className="skill-entry" key={`${item?.queue_position ?? 'unknown'}-${index}`}><summary>
       <span className="skill-queue-position">{Number.isInteger(item?.queue_position) && item.queue_position >= 0 ? item.queue_position + 1 : '—'}</span>
       <span className="skill-entry-name"><strong>{skillName(item, names)}</strong><small>{item?.finish_date ? `Окончание: ${shortDate(item.finish_date)} (время браузера)` : 'Время окончания не указано'}</small></span>
-      <LevelSquares level={item?.finished_level} target/><ChevronDown size={15}/></summary><div className="skill-entry-details"><Value value={item}/></div></details>)}</div> : <div className="pilot-empty"><strong>В сохранённой очереди записей нет</strong></div>}
+      <LevelSquares level={queuedSkillLevel(item, levels)} target={item?.finished_level} observedTargets={observedTargets[index]} queue/><ChevronDown size={15}/></summary><div className="skill-entry-details"><Value value={item}/></div></details>)}</div> : <div className="pilot-empty"><strong>В сохранённой очереди записей нет</strong></div>}
   </div>
 }
 
@@ -234,9 +296,12 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
   const [category, setCategory] = useState('')
   const [moduleKey, setModuleKey] = useState('')
   const [dataset, setDataset] = useState(null)
+  const [queueTraining, setQueueTraining] = useState(null)
   const [dataError, setDataError] = useState('')
   const [loading, setLoading] = useState(false)
   const dataRequest = useRef(null)
+  const trainingRequest = useRef(null)
+  const trainingRetryAfter = useRef(0)
   const [dataRun, setDataRun] = useState(0)
   const [offset, setOffset] = useState(0)
   const [journalFilter, setJournalFilter] = useState('all')
@@ -259,7 +324,8 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
     // Discard any earlier in-flight parent response before rechecking access;
     // otherwise a delayed success could briefly restore private data.
     dataRequest.current?.controller.abort(); dataRequest.current = null
-    setDataset(null); setLoading(false)
+    trainingRequest.current?.abort(); trainingRequest.current = null
+    setDataset(null); setQueueTraining(null); setLoading(false)
     setRevision(v => v + 1); setDataRun(v => v + 1)
   }
 
@@ -275,7 +341,8 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
         const result = await api(`/api/pilots/${id}`, { signal: controller.signal, onRefusal: status => {
           if (!cancelled && !controller.signal.aborted) {
             mailRequest.current?.abort(); detailRequest.current?.abort(); dataRequest.current?.controller.abort(); dataRequest.current = null
-            setProfile(null); setDataset(null); setMail(null); setDetail(null)
+            trainingRequest.current?.abort(); trainingRequest.current = null
+            setProfile(null); setDataset(null); setQueueTraining(null); setMail(null); setDetail(null)
             setLoading(false); setMailBusy(false); setDetailBusy(false)
             setError(`Ошибка запроса (${status})`)
           }
@@ -287,7 +354,8 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
         if (!cancelled) {
           if (!isTemporaryReadError(err)) {
             mailRequest.current?.abort(); detailRequest.current?.abort(); dataRequest.current?.controller.abort(); dataRequest.current = null
-            setProfile(null); setDataset(null); setMail(null); setDetail(null)
+            trainingRequest.current?.abort(); trainingRequest.current = null
+            setProfile(null); setDataset(null); setQueueTraining(null); setMail(null); setDetail(null)
             setLoading(false); setMailBusy(false); setDetailBusy(false)
           }
           setError(err.message)
@@ -334,8 +402,8 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
     api(`/api/pilots/${id}/data/${moduleKey}?offset=${offset}&limit=50${filterQuery}`, { signal: controller.signal, onRefusal: status => {
       if (!controller.signal.aborted) {
         request.dirty = false
-        mailRequest.current?.abort(); detailRequest.current?.abort()
-        setDataset(null); setMail(null); setDetail(null); setMailBusy(false); setDetailBusy(false)
+        mailRequest.current?.abort(); detailRequest.current?.abort(); trainingRequest.current?.abort(); trainingRequest.current = null
+        setDataset(null); setQueueTraining(null); setMail(null); setDetail(null); setMailBusy(false); setDetailBusy(false)
         setDataError(`Ошибка запроса (${status})`)
       }
     } }).then(data => {
@@ -346,8 +414,8 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
       if (!controller.signal.aborted) {
         if (!isTemporaryReadError(err)) {
           request.dirty = false
-          mailRequest.current?.abort(); detailRequest.current?.abort()
-          setDataset(null); setMail(null); setDetail(null); setMailBusy(false); setDetailBusy(false)
+          mailRequest.current?.abort(); detailRequest.current?.abort(); trainingRequest.current?.abort(); trainingRequest.current = null
+          setDataset(null); setQueueTraining(null); setMail(null); setDetail(null); setMailBusy(false); setDetailBusy(false)
         }
         setDataError(err.message)
       }
@@ -401,7 +469,7 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
           ? { ...current, ...value, kind, recordId, versions: value.version_count ? current.versions : undefined } : current)
       } catch (err) {
         if (!controller.signal.aborted) {
-          if (!isTemporaryReadError(err)) { setDetail(null); setDataset(null) }
+          if (!isTemporaryReadError(err)) { trainingRequest.current?.abort(); trainingRequest.current = null; setQueueTraining(null); setDetail(null); setDataset(null) }
           else setDetail(current => current?.kind === kind && current.recordId === recordId
             ? { ...current, last_error: `Не удалось проверить обновление: ${err.message}` } : current)
         }
@@ -416,10 +484,63 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
   const showMail = moduleKey === 'mail' && Array.isArray(selectedItems)
   const showSkills = moduleKey === 'skills' && selectedItems && !Array.isArray(selectedItems) && Array.isArray(selectedItems.skills)
   const showSkillQueue = moduleKey === 'skillqueue' && Array.isArray(selectedItems)
+  const showSkinrComponents = moduleKey === 'skinr_components' && selectedItems && !Array.isArray(selectedItems) && Array.isArray(selectedItems.licenses)
+  const showStandings = moduleKey === 'standings' && Array.isArray(selectedItems)
+  const skillsModule = selectedCategory?.modules.find(item => item.key === 'skills')
+  const skillsCanLoad = Boolean(skillsModule && (skillsModule.status === 'ok' || skillsModule.status === 'partial' || (skillsModule.status === 'error' && skillsModule.last_success)))
   const canPage = Array.isArray(selectedItems) && Number.isInteger(dataset?.total)
   const backPage = profile?.pilot?.owned ? 'characters' : 'pilots'
   const label = profile?.pilot?.name || `Пилот #${id}`
   const initials = useMemo(() => label.split(/\s+/).map(x => x[0]).slice(0, 2).join(''), [label])
+
+  useEffect(() => {
+    // Skills and the queue have separate ESI scopes. Read skills through their
+    // normal authorized endpoint; never infer a trained level from the queue.
+    // Revalidate without clearing good data while a slow read is in flight.
+    if (!showSkillQueue || !skillsCanLoad) { setQueueTraining(null); return undefined }
+    let cancelled = false, timer, controller
+    const schedule = (delay = 30000) => { timer = setTimeout(() => { if (!document.hidden) load(); else schedule() }, delay) }
+    const load = async () => {
+      controller = new AbortController()
+      trainingRequest.current = controller
+      try {
+        const result = await api(`/api/pilots/${id}/data/skills?offset=0&limit=50`, {
+          signal: controller.signal,
+          onRefusal: status => {
+            if (!cancelled && !controller.signal.aborted) {
+              setQueueTraining(null)
+              if (status === 403 || status === 404) {
+                // A refusal can mean only the skills scope was withdrawn, but
+                // it can also signal loss of the shared category or consent.
+                // Discard an older queue read and check it again immediately.
+                // Back off the independent skills read so a persistent refusal
+                // cannot cause an immediate queue/skills request loop.
+                trainingRetryAfter.current = Date.now() + 30000
+                invalidateParentRead()
+              }
+            }
+          },
+        })
+        if (!cancelled && !controller.signal.aborted) {
+          const usable = result && ['ok', 'partial', 'error'].includes(result.status) &&
+            (result.status !== 'error' || result.last_success) && result.items &&
+            !Array.isArray(result.items) && Array.isArray(result.items.skills)
+          setQueueTraining(usable ? { id: String(id), skills: result.items.skills, status: result.status, last_success: result.last_success } : null)
+        }
+      } catch (err) {
+        if (!cancelled && !controller.signal.aborted) {
+          if (isTemporaryReadError(err)) setQueueTraining(current => current?.id === String(id) ? { ...current, readError: true } : null)
+          else setQueueTraining(null)
+        }
+      } finally {
+        if (trainingRequest.current === controller) trainingRequest.current = null
+        if (!cancelled && !controller.signal.aborted) schedule()
+      }
+    }
+    const delay = Math.max(0, trainingRetryAfter.current - Date.now())
+    if (delay) schedule(delay); else load()
+    return () => { cancelled = true; clearTimeout(timer); controller?.abort(); if (trainingRequest.current === controller) trainingRequest.current = null }
+  }, [api, id, category, moduleKey, showSkillQueue, skillsCanLoad, skillsModule?.status, skillsModule?.last_success, screenRevision])
 
   function changeJournalFilter(next) {
     if (next === journalFilter) return
@@ -437,7 +558,8 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
   async function stop() {
     if (!window.confirm('Остановить личную синхронизацию и удалить из рабочей базы снимки, архив и письма? Резервные копии не изменятся. Доступ в CCP отзывается отдельно и может затронуть корпоративный источник.')) return
     mailRequest.current?.abort(); detailRequest.current?.abort(); dataRequest.current?.controller.abort(); dataRequest.current = null
-    setDataset(null); setMail(null); setDetail(null); setLoading(false); setMailBusy(false); setDetailBusy(false)
+    trainingRequest.current?.abort(); trainingRequest.current = null
+    setDataset(null); setQueueTraining(null); setMail(null); setDetail(null); setLoading(false); setMailBusy(false); setDetailBusy(false)
     try {
       const result = await api(`/api/me/characters/${id}/personal`, { method: 'DELETE', csrf: session.csrf })
       setDataset(null); setMail(null); setDetail(null); setRevision(v => v + 1); notify(result.message)
@@ -531,8 +653,10 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
             </details>) : <div className="pilot-empty"><Mail size={21}/><strong>Писем в выборке нет</strong></div>}</div>}
 
             {showSkills && <SkillsBrowser value={selectedItems} names={currentNames}/>}
-            {showSkillQueue && <SkillQueue items={selectedItems} names={currentNames}/>}
-            {moduleKey !== 'wallet' && !showMail && !showSkills && !showSkillQueue && selectedItems !== null && (Array.isArray(selectedItems) ? selectedItems.length ? <RecordList items={selectedItems} details={selected.details || []} onOpen={openDetail} onClose={closeDetail} onVersions={openVersions} detail={detail} detailBusy={detailBusy} formatEveTitles={moduleKey === 'titles'}/> : <div className="pilot-empty"><Boxes size={21}/><strong>В этой выборке записей нет</strong></div> : <DataObject value={selectedItems} details={selected.details || []} onOpen={openDetail} onClose={closeDetail} onVersions={openVersions} detail={detail} detailBusy={detailBusy}/>)}
+            {showSkillQueue && <SkillQueue items={selectedItems} names={currentNames} training={skillsCanLoad && queueTraining?.id === String(id) ? queueTraining : null}/>}
+            {showSkinrComponents && <SkinrComponents value={selectedItems}/>}
+            {showStandings && <Standings items={selectedItems}/>}
+            {moduleKey !== 'wallet' && !showMail && !showSkills && !showSkillQueue && !showSkinrComponents && !showStandings && selectedItems !== null && (Array.isArray(selectedItems) ? selectedItems.length ? <RecordList items={selectedItems} details={selected.details || []} onOpen={openDetail} onClose={closeDetail} onVersions={openVersions} detail={detail} detailBusy={detailBusy} recordKind={moduleKey} formatEveTitles={moduleKey === 'titles'}/> : <div className="pilot-empty"><Boxes size={21}/><strong>В этой выборке записей нет</strong></div> : <DataObject value={selectedItems} details={selected.details || []} onOpen={openDetail} onClose={closeDetail} onVersions={openVersions} detail={detail} detailBusy={detailBusy}/>)}
             {canPage && <div className="pilot-pagination"><button className="button button-secondary" disabled={offset === 0} onClick={() => setOffset(v => Math.max(0, v - 50))}>Назад</button><span>{dataset.total ? `${offset + 1}–${Math.min(offset + 50, dataset.total)} из ${dataset.total}` : '0 записей'}{!dataset.complete ? ' · выборка неполная' : ''}</span><button className="button button-secondary" disabled={offset + 50 >= dataset.total} onClick={() => setOffset(v => v + 50)}>Дальше</button></div>}
           </>}
         </section></div></NamesProvider>}

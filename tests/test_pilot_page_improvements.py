@@ -239,3 +239,61 @@ def test_malformed_structure_refresh_preserves_last_good_name_with_warning(pilot
     with db.connection() as conn:
         row = conn.execute("SELECT data_encrypted,status FROM pilot_details WHERE character_id=? AND kind='location_structure' AND record_id='12345'", (PILOT,)).fetchone()
         assert row['data_encrypted'] == original and row['status'] == 'error'
+
+
+def test_queue_and_skills_are_independently_authorized_and_missing_snapshot_is_not_zero(pilot_app):
+    queue = [{'skill_id': 3300, 'queue_position': 0, 'finished_level': 5}]
+    skills = {'skills': [{'skill_id': 3300, 'trained_skill_level': 3, 'active_skill_level': 3}], 'total_sp': 12345}
+    save(pilot_app, 'skillqueue', queue)
+    assign(pilot_app, category='pilot_skills')
+    with TestClient(pilot_app, base_url='https://example.test') as owner, TestClient(pilot_app, base_url='https://example.test') as reader, TestClient(pilot_app, base_url='https://example.test') as stranger:
+        switch_session(owner, pilot_app, 'owner'); switch_session(reader, pilot_app, 'reader'); switch_session(stranger, pilot_app, 'stranger')
+        base = f'/api/pilots/{PILOT}/data/'
+        assert stranger.get(base + 'skillqueue').status_code == 404
+        assert reader.get(base + 'skillqueue').json()['items'] == queue
+        assert reader.get(base + 'skills').json()['items'] is None  # waiting, not a level-zero snapshot
+        save(pilot_app, 'skills', skills)
+        assert reader.get(base + 'skills').json()['items'] == skills
+        with pilot_app.state.db.connection() as conn:
+            # Consent to the queue alone must not authorize the skill snapshot.
+            conn.execute('UPDATE pilot_authorizations SET scopes=? WHERE character_id=?',
+                         (json.dumps([PILOT_MODULES['skillqueue'].scope]), PILOT))
+        assert reader.get(base + 'skillqueue').json()['items'] == queue
+        assert reader.get(base + 'skills').status_code == 403
+        assert owner.get(base + 'skills').status_code == 403
+        assert next(m for c in owner.get(f'/api/pilots/{PILOT}').json()['categories'] for m in c['modules'] if m['key'] == 'skills')['status'] == 'no_scope'
+        with pilot_app.state.db.connection() as conn:
+            conn.execute('UPDATE pilot_authorizations SET scopes=? WHERE character_id=?',
+                         (json.dumps([PILOT_MODULES['skillqueue'].scope, PILOT_MODULES['skills'].scope]), PILOT))
+            conn.execute("UPDATE pilot_snapshots SET status='forbidden' WHERE character_id=? AND module='skills'", (PILOT,))
+        assert reader.get(base + 'skills').json()['items'] is None
+        assert reader.get(base + 'skillqueue').json()['items'] == queue
+        with pilot_app.state.db.connection() as conn:
+            conn.execute("DELETE FROM role_assignments WHERE user_id='reader' AND role_id='private-test' AND corporation_id=?", (CORP,))
+        assert reader.get(base + 'skills').status_code == 404
+        assert reader.get(base + 'skillqueue').status_code == 404
+
+
+def test_skill_snapshot_scope_revoked_during_decryption_cannot_leak(pilot_app, monkeypatch):
+    save(pilot_app, 'skills', {'skills': [{'skill_id': 3300, 'trained_skill_level': 3}], 'total_sp': 12345})
+    save(pilot_app, 'skillqueue', [{'skill_id': 3300, 'queue_position': 0, 'finished_level': 5}])
+    assign(pilot_app, category='pilot_skills')
+    entered, release = threading.Event(), threading.Event()
+    original = pilots.decrypt_json
+    def slow(settings, ciphertext):
+        value = original(settings, ciphertext)
+        if isinstance(value, dict) and value.get('total_sp') == 12345:
+            entered.set(); assert release.wait(5)
+        return value
+    monkeypatch.setattr(pilots, 'decrypt_json', slow)
+    with TestClient(pilot_app, base_url='https://example.test') as reader, ThreadPoolExecutor() as pool:
+        switch_session(reader, pilot_app, 'reader')
+        future = pool.submit(reader.get, f'/api/pilots/{PILOT}/data/skills')
+        assert entered.wait(5)
+        with pilot_app.state.db.connection() as conn:
+            conn.execute('UPDATE pilot_authorizations SET scopes=? WHERE character_id=?',
+                         (json.dumps([PILOT_MODULES['skillqueue'].scope]), PILOT))
+        release.set()
+        result = future.result(timeout=5)
+        assert result.status_code == 403 and '12345' not in result.text
+        assert reader.get(f'/api/pilots/{PILOT}/data/skillqueue').status_code == 200

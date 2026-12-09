@@ -7,6 +7,7 @@ import { pilotHash, pilotIdFromHash } from './pilotRoutes'
 import { rosterMatches } from './rosterSearch'
 import PilotPage, { NamesProvider, RecordList, Value } from './PilotPage'
 import { readableType, resolvedName } from './recordPresentation'
+import { formatMoney } from './moneyPresentation'
 import RosterDiagnostics from './RosterDiagnostics'
 import CorporateExtraPage from './CorporateExtraPage'
 import {
@@ -117,7 +118,7 @@ function isk(value, compact = false) {
   const n = Number(value)
   if (compact && Math.abs(n) >= 1e9) return `${number(n / 1e9, 2)} млрд`
   if (compact && Math.abs(n) >= 1e6) return `${number(n / 1e6, 1)} млн`
-  return number(n, 2)
+  return formatMoney(value)
 }
 function date(value, withTime = true) {
   if (!value) return '—'
