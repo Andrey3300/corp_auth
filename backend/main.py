@@ -16,13 +16,13 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
-from . import corporate_contracts, corporate_sync, pilots, pilot_details, pilot_sync, public_pilots, sso, sync
+from . import corporate_contracts, corporate_sync, pilots, pilot_details, pilot_scheduler, pilot_sync, public_pilots, sso, sync
 from .build import frontend_build_error
 from .config import ROOT, Settings
 from .constants import APP_BUILD, APP_REVISION, CORPORATE_PERMISSIONS, MODULE_PERMISSIONS, MODULE_SCOPES, PERMISSIONS
 from .corporate_catalog import EXTENDED_CATEGORIES, EXTENDED_MODULES, EXTENDED_SCOPES, disclosure as corporate_disclosure
 from .db import Database, audit, dump
-from .pilot_catalog import PILOT_DETAILS, PILOT_SCOPES, disclosure
+from .pilot_catalog import CURRENT_SHARING_POLICY, LEGACY_SHARING_POLICY, PILOT_DETAILS, PILOT_SCOPES, disclosure
 from .name_resolver import NameResolver
 from .security import (FLOW_COOKIE, SESSION_COOKIE, Principal, create_session, csrf_for,
                        get_principal, permissions_for, require_admin, require_csrf, require_permission, set_cookie, verify_mfa)
@@ -119,6 +119,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     names = NameResolver(db, settings)
     db.initialize()
     detail_refreshes = pilot_details.DetailRefreshQueue(db, settings)
+    pilot_jobs = pilot_scheduler.PilotScheduler(db, settings)
     with db.connection() as conn:
         # Keep the legacy marker to reject incompatible databases on later starts.
         conn.execute("INSERT OR IGNORE INTO app_metadata(key,value) VALUES('mode','live')")
@@ -147,28 +148,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     sync.sync_corporation(db, settings, corp_id)
             except Exception:
                 # Avoid logging secrets or external request URLs.
-                pass
-            stop.wait(60)
-
-    def pilot_worker():
-        if stop.wait(12):
-            return
-        while not stop.is_set():
-            try:
-                with db.connection() as conn:
-                    chars = [r['character_id'] for r in conn.execute(
-                        "SELECT character_id FROM pilot_authorizations WHERE state='ready' ORDER BY character_id").fetchall()]
-                for character_id in chars:
-                    if stop.is_set():
-                        return
-                    try:
-                        pilot_sync.sync_pilot(db, settings, character_id)
-                    except Exception:
-                        # One damaged character must not starve all later pilots.
-                        # Do not log private data, tokens, or upstream URLs.
-                        continue
-            except Exception:
-                # Do not log ESI URLs, tokens, personal contents or raw errors.
                 pass
             stop.wait(60)
 
@@ -225,7 +204,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             threads.append(threading.Thread(target=worker, name='esi-sync', daemon=True))
             threads.append(threading.Thread(target=name_worker, name='eve-public-names', daemon=True))
             if settings.pilot_data_enabled:
-                threads.append(threading.Thread(target=pilot_worker, name='pilot-esi-sync', daemon=True))
+                threads.append(threading.Thread(target=pilot_jobs.run, name='pilot-esi-sync', daemon=True))
                 threads.append(threading.Thread(target=detail_refresh_worker, name='pilot-detail-refresh', daemon=True))
             if settings.corporate_extended_enabled:
                 threads.append(threading.Thread(target=corporate_extended_worker, name='corporate-extra-sync', daemon=True))
@@ -233,6 +212,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 thread.start()
         yield
         stop.set()
+        pilot_jobs.close()
         for thread in threads:
             thread.join(timeout=2)
 
@@ -241,6 +221,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.db = db
     app.state.names = names
     app.state.detail_refreshes = detail_refreshes
+    app.state.pilot_jobs = pilot_jobs
 
     @app.middleware('http')
     async def security_headers(request: Request, call_next):
@@ -320,10 +301,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # With personal sync off, sources still explicitly approve every
             # enabled corporate section at once. No write scopes are requested.
             scopes = sorted(set(MODULE_SCOPES.values()) | set(EXTENDED_SCOPES))
+        policy = (CURRENT_SHARING_POLICY if settings.pilot_data_enabled and set(PILOT_SCOPES).issubset(scopes)
+                  else LEGACY_SHARING_POLICY)
         url, state = sso.authorization_url(settings, db, payload.purpose,
                                            principal.user_id if principal and payload.purpose != 'login' else None,
                                            principal.session_hash if principal and payload.purpose != 'login' else None,
-                                           scopes)
+                                           scopes, sharing_policy=policy)
         response = JSONResponse({'url': url})
         set_cookie(response, FLOW_COOKIE, state, settings, max_age=600, path='/api/auth/callback')
         return response
@@ -338,6 +321,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not settings.sso_configured:
                 raise sso.ExternalError('SSO отключён')
             flow = sso.consume_flow(settings, db, state, request.cookies.get(FLOW_COOKIE, ''))
+            if flow.get('sharing_policy') not in (LEGACY_SHARING_POLICY, CURRENT_SHARING_POLICY):
+                raise sso.ExternalError('Неизвестные условия авторизации. Начните заново.')
             if error or not code:
                 raise sso.ExternalError('Авторизация отменена')
             if flow['purpose'] != 'login':
@@ -478,13 +463,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                     conn.execute("UPDATE sources SET state='reauthorize',last_error=? WHERE character_id=?",
                                                  ('Новая авторизация не содержит прежние права источника; проверьте настройки и подключите его заново.', character_id))
                             conn.execute('''INSERT INTO pilot_authorizations(character_id,refresh_token_encrypted,scopes,state,
-                                         consent_corporation_id,verified_corporation_id,corporation_checked_at,updated_at) VALUES(?,?,?,?,?,?,?,?)
-                                         ON CONFLICT(character_id) DO UPDATE SET refresh_token_encrypted=excluded.refresh_token_encrypted,
-                                         scopes=excluded.scopes,state=excluded.state,consent_corporation_id=excluded.consent_corporation_id,
+                                         consent_corporation_id,verified_corporation_id,corporation_checked_at,updated_at,sharing_policy)
+                                         VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(character_id) DO UPDATE SET
+                                         refresh_token_encrypted=excluded.refresh_token_encrypted,scopes=excluded.scopes,
+                                         state=excluded.state,consent_corporation_id=excluded.consent_corporation_id,
                                          verified_corporation_id=excluded.verified_corporation_id,
-                                         corporation_checked_at=excluded.corporation_checked_at,updated_at=excluded.updated_at''',
+                                         corporation_checked_at=excluded.corporation_checked_at,updated_at=excluded.updated_at,
+                                         sharing_policy=excluded.sharing_policy''',
                                          (character_id, encrypted, dump(claims['scopes']), 'ready',
-                                          verified_corp, verified_corp, verified_at, now))
+                                          verified_corp, verified_corp, verified_at, now, flow['sharing_policy']))
                             conn.execute('DELETE FROM app_metadata WHERE key=?', (f'pilot_error_pause:{character_id}',))
                             audit(conn, user_id, 'pilot.authorized', f'character={character_id}')
                         elif flow['purpose'] == 'source':
@@ -500,6 +487,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     with db.connection() as conn:
                         conn.execute('DELETE FROM sessions WHERE id_hash=?', (principal.session_hash,))
                 create_session(db, settings, response, user_id)
+            if personal_requested and settings.start_worker:
+                # The transaction and login session have succeeded. Existing
+                # jobs remain recoverable by the periodic/startup scan.
+                pilot_jobs.wake(character_id)
         except sso.OwnerMismatch:
             response = RedirectResponse('/?auth=owner_changed', status_code=303)
         except HTTPException:
@@ -522,18 +513,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         get_principal(request)
         with sso.snapshot_lock(char_id):
             principal = get_principal(request)
-            return pilots.profile(db, settings, principal, char_id)
+            result = pilots.profile(db, settings, principal, char_id)
+            # Do not reveal a collection problem for a roster-only identity to
+            # users who have no right to the character's personal categories.
+            result['worker_error'] = bool(settings.start_worker and settings.pilot_data_enabled and
+                                          (result['pilot']['owned'] or result['categories'] or principal.is_admin) and
+                                          pilot_jobs.has_error(char_id))
+            return result
 
     @app.get('/api/pilots/{char_id}/portrait')
     def pilot_portrait(char_id: int, request: Request):
         valid_id(char_id)
         principal = get_principal(request)
-        pilots.pilot_context(db, principal, char_id)
+        pilots.pilot_context(db, settings, principal, char_id)
         try:
             image, media_type = sso.character_portrait(settings, char_id)
         except sso.ExternalError as exc:
             raise HTTPException(503, exc.message) from exc
-        pilots.pilot_context(db, get_principal(request), char_id)
+        pilots.pilot_context(db, settings, get_principal(request), char_id)
         return Response(image, media_type=media_type)
 
     @app.post('/api/pilots/{char_id}/public/{kind}')
@@ -546,7 +543,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with sso.source_lock(char_id):
             principal = get_principal(request)
             require_csrf(request, principal)
-            pilots.pilot_context(db, principal, char_id)
+            pilots.pilot_context(db, settings, principal, char_id)
             try:
                 result = public_pilots.load(db, settings, char_id, kind)
             except sso.ExternalError as exc:
@@ -555,7 +552,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # A role, roster entry, session or MFA could change while ESI waits.
             principal = get_principal(request)
             require_csrf(request, principal)
-            pilots.pilot_context(db, principal, char_id)
+            pilots.pilot_context(db, settings, principal, char_id)
             return pilots.browser_numbers(result)
 
     @app.get('/api/pilots/{char_id}/data/{module}')
@@ -689,7 +686,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             principal = get_principal(request)
             if pilots.module_data(db, settings, principal, char_id, 'mail', 0, 1)['items'] is None:
                 raise HTTPException(404, 'Письмо не найдено или недоступно')
-            context = pilots.pilot_context(db, principal, char_id)
+            context = pilots.pilot_context(db, settings, principal, char_id)
             if not context['owned']:
                 with db.connection() as conn:
                     audit(conn, principal.user_id, 'pilot.mail_viewed', f'character={char_id}; mail={mail_id}')
@@ -831,7 +828,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             principal = get_principal(request)
             if pilots.module_data(db, settings, principal, char_id, detail.module, 0, 1)['items'] is None:
                 raise HTTPException(404, 'Раздел недоступен')
-            context = pilots.pilot_context(db, principal, char_id)
+            context = pilots.pilot_context(db, settings, principal, char_id)
             if not context['owned'] and result['items']:
                 with db.connection() as conn:
                     audit(conn, principal.user_id, 'pilot.detail_history_viewed',

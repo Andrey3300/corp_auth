@@ -810,7 +810,7 @@ def sync_one_mail_body(db: Database, settings: Settings, character_id: int):
     with db.connection() as conn:
         row = conn.execute('''SELECT h.record_id FROM pilot_history h
                               JOIN pilot_snapshots s ON s.character_id=h.character_id AND s.module='mail' AND s.status IN ('ok','partial')
-                              LEFT JOIN pilot_mail_bodies b ON b.character_id=h.character_id AND CAST(b.mail_id AS TEXT)=h.record_id
+                              LEFT JOIN pilot_mail_bodies b ON b.character_id=h.character_id AND b.mail_id=CAST(h.record_id AS INTEGER)
                               WHERE h.character_id=? AND h.module='mail'
                                 AND (b.mail_id IS NULL OR (b.data_encrypted IS NULL AND b.next_allowed_at<=?))
                               ORDER BY h.sort_key DESC,h.record_id DESC LIMIT 1''', (character_id, now)).fetchone()

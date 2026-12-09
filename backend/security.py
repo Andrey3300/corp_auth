@@ -101,8 +101,8 @@ def permissions_for(db: Database, principal: Principal, corp_id: int) -> set[str
             WHERE ra.user_id=? AND (ra.corporation_id IS NULL OR ra.corporation_id=?)
         ''', (principal.user_id, corp_id, principal.user_id, corp_id)).fetchall()
     permissions = {r['permission'] for r in rows if r['permission'] in PERMISSIONS}
-    # Superadmin's built-in access is corporate only; viewing someone else's
-    # personal categories requires an independently assigned role in pilots.py.
+    # This function covers corporate endpoints. Personal access has a separate
+    # consent, scope and MFA check in pilots.py; do not mix those grants here.
     return permissions | (set(CORPORATE_PERMISSIONS) if principal.is_admin else set())
 
 

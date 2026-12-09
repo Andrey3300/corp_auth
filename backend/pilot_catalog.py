@@ -12,6 +12,12 @@ from dataclasses import dataclass
 # two hours; CCP's affiliation endpoint itself can be cached for about an hour.
 MEMBERSHIP_TRUST_SECONDS = 7200
 
+# Existing grants were disclosed only to the owner's corporation's roles.
+# Site-wide recruitment access is granted only after the new disclosure and a
+# successful scoped CCP flow; updating the application alone never broadens it.
+LEGACY_SHARING_POLICY = 'corporation_v1'
+CURRENT_SHARING_POLICY = 'site_v1'
+
 
 @dataclass(frozen=True)
 class PilotModule:

@@ -8,7 +8,7 @@
     "build": "vite build",
     "preview": "vite preview --host 0.0.0.0",
     "test": "node --test",
-    "test:browser": "node browser-tests/pilotPage.mjs"
+    "test:browser": "node browser-tests/pilotPage.mjs && node browser-tests/recruitment.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",

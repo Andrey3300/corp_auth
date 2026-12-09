@@ -41,7 +41,9 @@ CREATE TABLE IF NOT EXISTS oauth_flows (
     session_hash TEXT,
     requested_scopes TEXT NOT NULL,
     expires_at INTEGER NOT NULL,
-    issued_at_ms INTEGER
+    issued_at_ms INTEGER,
+    -- Old/in-flight authorizations retain the disclosure they started with.
+    sharing_policy TEXT NOT NULL DEFAULT 'corporation_v1'
 );
 CREATE TABLE IF NOT EXISTS corporations (
     id INTEGER PRIMARY KEY,
@@ -95,7 +97,9 @@ CREATE TABLE IF NOT EXISTS pilot_authorizations (
     consent_corporation_id INTEGER,
     verified_corporation_id INTEGER,
     corporation_checked_at INTEGER,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    -- Legacy grants remain bound to the disclosure in effect at consent.
+    sharing_policy TEXT NOT NULL DEFAULT 'corporation_v1'
 );
 CREATE TABLE IF NOT EXISTS pilot_snapshots (
     character_id INTEGER NOT NULL REFERENCES pilot_authorizations(character_id) ON DELETE CASCADE,
@@ -406,6 +410,11 @@ class Database:
                 conn.execute('ALTER TABLE characters ADD COLUMN owner_hash TEXT')
             if 'issued_at_ms' not in {row['name'] for row in conn.execute('PRAGMA table_info(oauth_flows)')}:
                 conn.execute('ALTER TABLE oauth_flows ADD COLUMN issued_at_ms INTEGER')
+            # Neither previously granted permissions nor a flow already open at
+            # upgrade has seen the new site-wide recruitment disclosure.
+            for table in ('oauth_flows', 'pilot_authorizations'):
+                if 'sharing_policy' not in {row['name'] for row in conn.execute(f'PRAGMA table_info({table})')}:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN sharing_policy TEXT NOT NULL DEFAULT 'corporation_v1'")
             if 'verified_corporation_id' not in {row['name'] for row in conn.execute('PRAGMA table_info(pilot_authorizations)')}:
                 conn.execute('ALTER TABLE pilot_authorizations ADD COLUMN verified_corporation_id INTEGER')
                 # Older experimental snapshots used the longer-cached public

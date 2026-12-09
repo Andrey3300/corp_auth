@@ -21,7 +21,7 @@ from .config import Settings
 from .constants import ESI_COMPATIBILITY_DATE
 from .corporate_catalog import EXTENDED_MODULES
 from .db import Database, audit, dump
-from .pilot_catalog import PILOT_MODULES
+from .pilot_catalog import LEGACY_SHARING_POLICY, PILOT_MODULES
 from .security import digest
 
 SSO_BASE = 'https://login.eveonline.com'
@@ -191,7 +191,8 @@ def request_json(method: str, url: str, *, headers=None, params=None, data=None,
 
 
 def authorization_url(settings: Settings, db: Database, purpose: str, user_id: str | None,
-                      session_hash: str | None, scopes: list[str]) -> tuple[str, str]:
+                      session_hash: str | None, scopes: list[str],
+                      sharing_policy: str = LEGACY_SHARING_POLICY) -> tuple[str, str]:
     state = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
@@ -202,8 +203,10 @@ def authorization_url(settings: Settings, db: Database, purpose: str, user_id: s
         # Tombstones only need to cover the lifetime of pre-deletion flows.
         conn.execute("DELETE FROM app_metadata WHERE key LIKE 'pilot_revoked:%' AND CAST(value AS INTEGER)<?",
                      (issued_ms - 620_000,))
-        conn.execute('INSERT INTO oauth_flows(state_hash,verifier_encrypted,purpose,user_id,session_hash,requested_scopes,expires_at,issued_at_ms) VALUES(?,?,?,?,?,?,?,?)',
-                     (digest(state), encrypted, purpose, user_id, session_hash, dump(scopes), int(time.time()) + 600, issued_ms))
+        conn.execute('''INSERT INTO oauth_flows(state_hash,verifier_encrypted,purpose,user_id,session_hash,
+                     requested_scopes,expires_at,issued_at_ms,sharing_policy) VALUES(?,?,?,?,?,?,?,?,?)''',
+                     (digest(state), encrypted, purpose, user_id, session_hash, dump(scopes),
+                      int(time.time()) + 600, issued_ms, sharing_policy))
     params = {'response_type': 'code', 'client_id': settings.client_id, 'redirect_uri': settings.redirect_uri,
               'state': state, 'code_challenge': challenge, 'code_challenge_method': 'S256'}
     if scopes:

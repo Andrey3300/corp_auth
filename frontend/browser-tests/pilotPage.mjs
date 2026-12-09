@@ -40,14 +40,14 @@ const history = [
   { record_id: 3, corporation_id: 300, corporation_name: 'Latest Corporation', start_date: '2022-01-01T00:00:00Z' },
   { record_id: 2, corporation_id: 200, corporation_name: 'Middle Corporation', start_date: '2021-01-01T00:00:00Z' },
 ]
-const responseHeaders = { 'content-type': 'application/json; charset=utf-8', 'x-korpus-build': 'korpus-pilot-6' }
+const responseHeaders = { 'content-type': 'application/json; charset=utf-8', 'x-korpus-build': 'korpus-pilot-7' }
 const reply = (route, body, status = 200) => route.fulfill({ status, headers: responseHeaders, body: JSON.stringify(body) })
 await page.route('**/api/**', async route => {
   const request = route.request()
   const url = new URL(request.url())
   requests.push(url.pathname + url.search)
   try {
-    if (url.pathname === '/api/session') return await reply(route, { mode: 'live', build: 'korpus-pilot-6', authenticated: true,
+    if (url.pathname === '/api/session') return await reply(route, { mode: 'live', build: 'korpus-pilot-7', authenticated: true,
       csrf: 'test-csrf', user: { id: 'synthetic', name: 'Test Pilot', is_admin: false, needs_mfa: false }, characters: [] })
     if (url.pathname === '/api/corporations') return await reply(route, [])
     if (url.pathname.endsWith('/portrait')) return await route.fulfill({ status: 404 })
