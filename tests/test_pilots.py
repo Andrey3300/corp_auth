@@ -287,6 +287,21 @@ def test_unlink_waits_for_inflight_refresh_and_cannot_resurrect_data(pilot_app, 
         assert not conn.execute('SELECT 1 FROM pilot_history WHERE character_id=?', (PILOT,)).fetchone()
 
 
+def test_mail_body_does_not_cache_an_unexpected_multipage_response(pilot_app, monkeypatch):
+    monkeypatch.setattr(sso, 'refresh_pilot', lambda *_: 'checked-token')
+    monkeypatch.setattr(sso, 'esi_get', lambda *_: ({'subject': 'partial', 'body': 'incomplete'},
+                                                   {'x-pages': '2', 'Cache-Control': 'max-age=3600'}))
+    with TestClient(pilot_app, base_url='https://example.test') as owner:
+        switch_session(owner, pilot_app, 'owner')
+        response = owner.post(f'/api/pilots/{PILOT}/mail/55', headers=csrf(owner))
+        assert response.status_code == 503
+        assert 'incomplete' not in response.text
+    with pilot_app.state.db.connection() as conn:
+        row = conn.execute('SELECT * FROM pilot_mail_bodies WHERE character_id=? AND mail_id=55', (PILOT,)).fetchone()
+        assert row['data_encrypted'] is None
+        assert row['next_allowed_at'] >= int(time.time()) + 3590
+
+
 def test_mail_forbidden_stops_background_and_hides_stored_bodies(pilot_app, monkeypatch):
     assign(pilot_app, category='pilot_mail')
     calls = []

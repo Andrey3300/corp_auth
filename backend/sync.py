@@ -9,7 +9,7 @@ import time
 from email.utils import parsedate_to_datetime
 from typing import Any
 
-from .cache import cache_deadline
+from .cache import cache_deadline, single_page_response
 from .config import Settings
 from .constants import MODULE_SCOPES, MODULE_TTL
 from .db import Database, dump
@@ -25,6 +25,10 @@ MAX_TRANSACTION_PAGES = 5
 def _lock(corp_id: int, module: str) -> threading.Lock:
     with _LOCKS_GUARD:
         return _LOCKS.setdefault((corp_id, module), threading.Lock())
+
+
+def _header(headers, name):
+    return next((value for key, value in headers.items() if str(key).lower() == name.lower()), None)
 
 
 def _page_cache_deadline(headers) -> float | None:
@@ -57,7 +61,7 @@ def _pages(settings: Settings, path: str, token: str, extra: dict | None = None,
         raise ExternalError('Неожиданный формат ответа ESI; прежние данные сохранены.')
     try:
         # A missing or changing page count must not be mistaken for a complete snapshot.
-        pages = int(headers.get('X-Pages'))
+        pages = int(_header(headers, 'X-Pages'))
     except (TypeError, ValueError) as exc:
         raise ExternalError('ESI не подтвердил число страниц; прежние данные сохранены.') from exc
     if pages == 0 and not data:
@@ -65,6 +69,7 @@ def _pages(settings: Settings, path: str, token: str, extra: dict | None = None,
     if pages < 1 or pages > MAX_PAGES:
         raise ExternalError('Число страниц ESI некорректно или слишком велико; полная синхронизация не завершена.')
     deadline = _page_cache_deadline(headers)
+    modified = _header(headers, 'Last-Modified')
     if pages > 1 and deadline is not None and deadline <= time.time() + min(30, 2 + 2 * pages):
         # Fetching successive pages across a cache refresh can silently omit rows.
         raise ExternalError('Кеш ESI скоро обновится; полный снимок будет повторён позже.', retry_after=60)
@@ -74,8 +79,11 @@ def _pages(settings: Settings, path: str, token: str, extra: dict | None = None,
         part, page_headers = esi_get(settings, path, token, params)
         if note_cache:
             note_cache(page_headers)
-        if not isinstance(part, list) or str(page_headers.get('X-Pages', '')) != str(pages):
+        if not isinstance(part, list) or str(_header(page_headers, 'X-Pages')) != str(pages):
             raise ExternalError('Число страниц ESI изменилось; прежние данные сохранены.')
+        page_modified = _header(page_headers, 'Last-Modified')
+        if modified and page_modified and modified != page_modified:
+            raise ExternalError('Страницы ESI относятся к разным снимкам; прежние данные сохранены.', retry_after=60)
         next_deadline = _page_cache_deadline(page_headers)
         if next_deadline is not None:
             deadline = min(deadline, next_deadline) if deadline is not None else next_deadline
@@ -121,7 +129,7 @@ def collect(settings: Settings, corp_id: int, module: str, token: str):
         if module == 'members':
             ids, headers = esi_get(settings, base + '/members', token)
             note_cache(headers)
-            if not isinstance(ids, list):
+            if not isinstance(ids, list) or not single_page_response(headers, ids):
                 raise ExternalError('Не удалось получить полный список участников.')
             ids = [_int_id(i) for i in ids]
             if len(set(ids)) != len(ids):
@@ -164,7 +172,7 @@ def collect(settings: Settings, corp_id: int, module: str, token: str):
                                         retry_after=exc.retry_after, http_status=exc.http_status,
                                         cache_until=exc.cache_until, successful_response=exc.successful_response) from exc
                 note_cache(headers)
-                if not isinstance(detail, dict):
+                if not isinstance(detail, dict) or not single_page_response(headers, detail):
                     raise ExternalError('Неполные данные POS; прежний список сохранён.')
                 item = dict(item)
                 item.update({'system_name': names.get(system_id, ''), 'type_name': names.get(item.get('type_id'), ''),
@@ -173,7 +181,7 @@ def collect(settings: Settings, corp_id: int, module: str, token: str):
         elif module == 'wallets':
             items, headers = esi_get(settings, base + '/wallets', token)
             note_cache(headers)
-            if not isinstance(items, list):
+            if not isinstance(items, list) or not single_page_response(headers, items):
                 raise ExternalError('Не удалось получить балансы кошельков.')
             _require_unique_objects(items, 'division')
             for item in items:
@@ -195,7 +203,7 @@ def collect(settings: Settings, corp_id: int, module: str, token: str):
                     params = {'from_id': cursor} if cursor is not None else None
                     items, headers = esi_get(settings, base + f'/wallets/{division}/transactions', token, params)
                     note_cache(headers)
-                    if not isinstance(items, list):
+                    if not isinstance(items, list) or not single_page_response(headers, items):
                         raise ExternalError('Неполный список транзакций; прежние данные сохранены.')
                     _require_objects(items)
                     if not items:
@@ -293,6 +301,13 @@ def apply_snapshot(db: Database, settings: Settings, corp_id: int, module: str, 
         if complete and module in ('members', 'citadels', 'pos', 'wallets'):
             for rid in old.keys() - records.keys():
                 conn.execute('DELETE FROM records WHERE corporation_id=? AND module=? AND record_id=?', (corp_id, module, rid))
+                if module == 'members':
+                    # A public cache entry for an unlinked roster-only identity
+                    # no longer has a reason to persist after its last roster.
+                    conn.execute('''DELETE FROM pilot_public_cache WHERE CAST(character_id AS TEXT)=?
+                                    AND NOT EXISTS (SELECT 1 FROM characters c WHERE c.id=pilot_public_cache.character_id)
+                                    AND NOT EXISTS (SELECT 1 FROM records r WHERE r.module='members'
+                                                    AND r.record_id=CAST(pilot_public_cache.character_id AS TEXT))''', (rid,))
         status = 'ok' if complete else 'partial'
         conn.execute('INSERT INTO sync_states(corporation_id,module,status,last_success,next_allowed_at,last_error,source_character_id,complete,revision,last_snapshot_count) '
                      'VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(corporation_id,module) DO UPDATE SET status=excluded.status,last_success=excluded.last_success,'

@@ -19,6 +19,7 @@ from cryptography.fernet import Fernet
 from .cache import cache_deadline
 from .config import Settings
 from .constants import ESI_COMPATIBILITY_DATE
+from .corporate_catalog import EXTENDED_MODULES
 from .db import Database, audit, dump
 from .pilot_catalog import PILOT_MODULES
 from .security import digest
@@ -53,9 +54,11 @@ def source_lock(character_id: int):
 # game mutations; no browser-controlled path, scope or URL reaches ESI.
 _ESI_GET_PATTERNS = tuple(re.compile(pattern) for pattern in (
     r'/characters/[0-9]+',
+    r'/characters/[0-9]+/corporationhistory',
     r'/corporations/[0-9]+',
     r'/corporations/[0-9]+/(?:members|contracts|structures|starbases|wallets)',
     r'/corporations/[0-9]+/starbases/[0-9]+',
+    r'/corporations/[0-9]+/contracts/[0-9]+/(?:items|bids)',
     r'/corporations/[0-9]+/wallets/[1-7]/(?:journal|transactions)',
     r'/characters/[0-9]+/mail/[0-9]+',
     r'/characters/[0-9]+/contracts/[0-9]+/(?:items|bids)',
@@ -66,8 +69,10 @@ _ESI_GET_PATTERNS = tuple(re.compile(pattern) for pattern in (
     r'/characters/[0-9]+/mercenary-tactical-operations/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
     r'/characters/[0-9]+/military-campaigns/objectives/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
     r'/killmails/[0-9]+/[0-9a-f]{40}',
+    r'/fleets/[0-9]+(?:/(?:members|wings))?',
     r'/universe/structures/[0-9]+',
     *(r'/characters/[0-9]+/' + re.escape(module.path) for module in PILOT_MODULES.values()),
+    *(re.escape(module.path).replace(re.escape('{corp_id}'), r'[0-9]+') for module in EXTENDED_MODULES.values()),
 ))
 
 

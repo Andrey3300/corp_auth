@@ -51,13 +51,13 @@ function NestedArray({ items }) {
     <div className="pilot-nested-item" key={index}><Value value={item}/></div>)}
     {visible < items.length && <button className="text-link" type="button" onClick={() => setVisible(v => v + 20)}>Показать ещё · {items.length - visible}</button>}</div>
 }
-function Value({ value }) {
+export function Value({ value }) {
   if (Array.isArray(value)) return <NestedArray items={value}/>
   if (value && typeof value === 'object') return <dl className="pilot-fields">{Object.entries(value).map(([key, item]) =>
     <div key={key}><dt>{prettyKey(key)}</dt><dd><Value value={item}/></dd></div>)}</dl>
   return <span className="pilot-value">{scalar(value)}</span>
 }
-function RecordList({ items, details = [], onOpen, onVersions, detail, detailBusy }) {
+export function RecordList({ items, details = [], onOpen, onVersions, detail, detailBusy }) {
   return <div className="pilot-records">{items.map((item, index) => {
     const object = item && typeof item === 'object' && !Array.isArray(item) ? item : null
     const title = object ? item.name || item.subject || item.title || item.description || item.ref_type?.replaceAll('_', ' ') || null : null
@@ -88,8 +88,40 @@ function DataObject({ value, details, onOpen, onVersions, detail, detailBusy }) 
     return <>{Object.keys(other).length > 0 && <div className="pilot-object"><Value value={other}/></div>}
       {value[field].length ? <RecordList items={value[field]} details={details} onOpen={onOpen} onVersions={onVersions} detail={detail} detailBusy={detailBusy}/> : <div className="pilot-empty"><Boxes size={21}/><strong>В этой выборке записей нет</strong></div>}</>
   }
+  if (!field && value && typeof value === 'object' && details?.some(option => value[option.id_field] != null)) {
+    return <RecordList items={[value]} details={details} onOpen={onOpen} onVersions={onVersions} detail={detail} detailBusy={detailBusy}/>
+  }
   return <div className="pilot-object"><Value value={value}/></div>
 }
+function PublicPilotData({ id, api, csrf }) {
+  const [result, setResult] = useState(null)
+  const [kind, setKind] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const request = useRef(null)
+  useEffect(() => () => request.current?.abort(), [id])
+  async function load(nextKind) {
+    request.current?.abort()
+    const controller = new AbortController()
+    request.current = controller
+    setKind(nextKind); setResult(null); setError(''); setLoading(true)
+    try {
+      const value = await api(`/api/pilots/${id}/public/${nextKind}`, { method: 'POST', csrf, signal: controller.signal,
+        onRefusal: () => { if (!controller.signal.aborted) setResult(null) } })
+      if (!controller.signal.aborted) setResult(value)
+    } catch (err) { if (!controller.signal.aborted) { setResult(null); setError(err.message) } }
+    finally { if (!controller.signal.aborted) setLoading(false) }
+  }
+  return <section className="panel pilot-public"><div className="pilot-public-head"><div><h2>Общедоступные сведения ESI</h2><p>По запросу: биография и история корпораций. Без личных разрешений; данные могут отставать из-за кеша CCP и не подтверждают текущий состав.</p></div><Database size={19}/></div>
+    <div className="pilot-public-actions"><button className="button button-secondary" disabled={loading} onClick={() => load('biography')}>Биография</button><button className="button button-secondary" disabled={loading} onClick={() => load('corporation_history')}>История корпораций</button></div>
+    {loading && <p className="pilot-public-message"><RefreshCw className="spin" size={15}/> Загружаем сведения…</p>}
+    {error && <p className="pilot-public-message" role="alert"><AlertCircle size={15}/> {error}</p>}
+    {!loading && result && <><p className="pilot-public-message">{result.status === 'error' ? `Показана старая копия: ${result.last_error || 'обновление недоступно'}.` : 'Получено'} {shortDate(result.last_success)} (время браузера)</p>
+      {kind === 'corporation_history' && Array.isArray(result.items) ? result.items.length ? <RecordList items={result.items}/> : <div className="pilot-empty"><strong>ESI не вернул записей</strong></div> : <div className="pilot-object"><Value value={result.items}/></div>}
+    </>}
+  </section>
+}
+
 function Portrait({ id, name }) {
   const [failed, setFailed] = useState(false)
   return <div className="pilot-portrait">{!failed ? <img src={`/api/pilots/${id}/portrait`} alt={`Портрет ${name}`} onError={() => setFailed(true)}/> : <span>{name?.slice(0, 1)?.toUpperCase() || '?'}</span>}</div>
@@ -263,16 +295,17 @@ export default function PilotPage({ id, session, api, navigate, startAuth, notif
     <div className="pilot-breadcrumb"><button onClick={() => navigate(backPage)}><ArrowLeft size={14}/> {profile.pilot.owned ? 'Мои персонажи' : 'Доступные пилоты'}</button><ChevronRight size={14}/><span>ПИЛОТ / {id}</span></div>
     {error && <div className="inline-notice error-notice" role="alert"><AlertCircle size={16}/><span>Не удалось обновить страницу: {error}. Показаны ранее полученные сведения.</span></div>}
     <section className="pilot-hero"><Portrait key={id} id={id} name={label}/><div className="pilot-identity"><span className="eyebrow">ЛИЧНОЕ ДЕЛО / {initials}</span><h1>{label}</h1><p>{profile.pilot.corporation_name || 'Корпорация не определена'} <span>·</span> <span className="mono">#{id}</span></p><div className="pilot-meta"><span><span className="status-dot"/> {profile.pilot.linked ? 'Подключён к платформе' : 'Не подключён к платформе'}</span><span><ShieldCheck size={14}/> Только чтение ESI</span></div></div><span className="pilot-hero-code">PERSONNEL / {id}</span></section>
-    <div className="pilot-summary"><div><span>ДОСТУП</span><strong>{profile.pilot.owned ? 'Владелец' : profile.categories.length ? 'По назначенной роли' : 'Только данные состава'}</strong></div><div><span>РАЗДЕЛЫ</span><strong>{profile.categories.length}</strong></div><div><span>ОБНОВЛЕНИЕ</span><strong>По кешу ESI</strong></div></div>
+    <div className="pilot-summary"><div><span>ДОСТУП</span><strong>{profile.pilot.owned ? 'Владелец' : profile.categories.length ? 'По назначенной роли' : profile.pilot.site_identity_only ? 'Только данные сайта' : 'Только данные состава'}</strong></div><div><span>РАЗДЕЛЫ</span><strong>{profile.categories.length}</strong></div><div><span>ОБНОВЛЕНИЕ</span><strong>По кешу ESI</strong></div></div>
+    <PublicPilotData key={id} id={id} api={api} csrf={session.csrf}/>
     {!profile.enabled ? <div className="pilot-notice"><LockKeyhole size={18}/><div><strong>Личные разделы ещё не включены</strong><p>Администратор должен подготовить разрешения CCP и защиту доступа перед включением. Корпоративные данные при этом не меняются.</p></div></div> : <>
       <div className="pilot-notice"><ShieldCheck size={18}/><div><strong>Данные принадлежат этому пилоту</strong><p>Личные категории доступны владельцу и назначенным ролям для его корпорации. Наличие пилота в составе само по себе не открывает почту, активы или кошелёк.</p></div></div>
       {profile.pilot.owned && <div className="pilot-actions"><button className="button button-secondary" onClick={() => startAuth('link')} disabled={busy}><ShieldCheck size={15}/> {profile.authorized ? 'Обновить разрешения' : 'Разрешить личные данные'}</button>{profile.authorized && <><button className="button button-secondary" disabled={syncBusy} onClick={refresh}><RefreshCw size={15}/> Проверить обновление</button><button className="text-link danger-link" onClick={stop}>Отключить и удалить личные данные</button></>}</div>}
       {profile.pilot.owned && !profile.authorized && <p className="pilot-helper">В EVE SSO выберите именно этого персонажа. Под кнопкой привязки и на странице входа указан список запрашиваемых разрешений. Отменить согласие можно в CCP.</p>}
       {profile.pilot.owned && profile.authorized && profile.sharing_state && profile.sharing_state !== 'ready' && <div className="inline-notice error-notice"><AlertCircle size={16}/><span>{profile.sharing_state === 'changed' ? 'Корпорация изменилась. Чтобы назначенные роли получили доступ, подтвердите разрешения заново.' : profile.sharing_state === 'stale' ? 'Недавно подтвердить корпорацию не удалось. Доступ по ролям приостановлен до проверки ESI.' : 'При согласии не удалось подтвердить корпорацию. После восстановления ESI подтвердите разрешения заново; доступ по ролям пока закрыт.'}</span></div>}
       {!profile.categories.length ? <div className="pilot-empty"><LockKeyhole size={22}/><strong>Личные разделы недоступны</strong><p>Пилот должен сам предоставить согласие, а вашей роли нужно отдельное право на категорию. При изменении корпорации доступ может потребовать нового согласия.</p></div> : <div className="pilot-data-layout">
-        <aside className="pilot-category-nav"><div className="pilot-nav-title">РАЗДЕЛЫ ПИЛОТА</div>{profile.categories.map(item => <button key={item.id} className={category === item.id ? 'active' : ''} onClick={() => { setCategory(item.id); setDataset(null); setMail(null) }}><span>{item.label}</span><ChevronRight size={14}/></button>)}</aside>
+        <aside className="pilot-category-nav"><div className="pilot-nav-title">РАЗДЕЛЫ ПИЛОТА</div>{profile.categories.map(item => <button key={item.id} className={category === item.id ? 'active' : ''} onClick={() => { if (category !== item.id) { setCategory(item.id); setDataset(null); setMail(null) } }}><span>{item.label}</span><ChevronRight size={14}/></button>)}</aside>
         <section className="panel pilot-content"><div className="pilot-panel-top"><div><span className="eyebrow">ЛИЧНЫЕ ДАННЫЕ / {category.replace('pilot_', '').toUpperCase()}</span><h2>{selectedCategory?.label}</h2><p>Снимки ESI · только чтение</p></div><Database size={21}/></div>
-          <div className="pilot-module-tabs">{selectedCategory?.modules.map(item => <button key={item.key} className={moduleKey === item.key ? 'active' : ''} onClick={() => { setDataset(null); setMail(null); setOffset(0); setModuleKey(item.key) }}>{item.label}</button>)}</div>
+          <div className="pilot-module-tabs">{selectedCategory?.modules.map(item => <button key={item.key} className={moduleKey === item.key ? 'active' : ''} onClick={() => { if (moduleKey !== item.key) { setDataset(null); setMail(null); setOffset(0); setModuleKey(item.key) } }}>{item.label}</button>)}</div>
           {selected && <><StateLine module={selected}/>{selected.note && <p className="pilot-note">{selected.note}</p>}
             {loading && <div className="pilot-empty"><RefreshCw className="spin" size={19}/><span>Загружаем сохранённые сведения…</span></div>}
             {dataError && <div className="pilot-empty"><AlertCircle size={20}/><strong>Раздел недоступен</strong><p>{dataError}</p></div>}

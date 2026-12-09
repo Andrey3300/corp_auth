@@ -12,7 +12,7 @@ import time
 import uuid
 
 from . import sso
-from .cache import cache_deadline
+from .cache import cache_deadline, single_page_response
 from .config import Settings
 from .db import Database
 from .pilot_catalog import HISTORY_IDENTITIES, PILOT_DETAILS, PILOT_MODULES, PilotDetail
@@ -23,6 +23,17 @@ from .pilot_sync import MAX_ITEMS, decrypt_json, encrypt_json
 BACKFILL_CATALOG_VERSION = 1
 BACKFILL_ROWS_PER_CYCLE = 25
 BACKFILL_ENCRYPTED_BYTES = 8 * 1024 * 1024
+
+# Required top-level fields in the pinned ESI schema. Fleet membership is
+# sensitive and rapidly changing; malformed results must not be cached as a
+# valid empty or partial fleet. Nested structures are not fully schema-checked.
+_FLEET_FIELDS = {
+    'fleet_info': (('motd', str), ('is_free_move', bool), ('is_registered', bool), ('is_voice_enabled', bool)),
+    'fleet_members': (('character_id', int), ('ship_type_id', int), ('wing_id', int), ('squad_id', int),
+                      ('role', str), ('role_name', str), ('join_time', str), ('takes_fleet_warp', bool),
+                      ('solar_system_id', int)),
+    'fleet_wings': (('id', int), ('name', str), ('squads', list)),
+}
 
 
 def _record_id(detail: PilotDetail, value) -> str:
@@ -61,6 +72,9 @@ def _eligible(detail: PilotDetail, item) -> bool:
 def _parent_items(detail: PilotDetail, data) -> list:
     if detail.array_field:
         data = data.get(detail.array_field) if isinstance(data, dict) else None
+    elif isinstance(data, dict) and PILOT_MODULES[detail.module].kind == 'object':
+        # Some parents (e.g. the current fleet) are single objects, not lists.
+        return [data]
     return data if isinstance(data, list) else []
 
 
@@ -297,7 +311,21 @@ def get_detail(db: Database, settings: Settings, character_id: int, kind: str,
         else:
             result, headers = sso.esi_get(settings, path, token)
         valid = ((detail.result_kind == 'object' and isinstance(result, dict)) or
-                 (detail.result_kind == 'list' and isinstance(result, list) and len(result) <= MAX_ITEMS))
+                 (detail.result_kind == 'list' and isinstance(result, list) and len(result) <= MAX_ITEMS and
+                  all(isinstance(item, dict) for item in result)))
+        # None of the currently catalogued detail GETs declares a page query in
+        # the pinned schema. If CCP unexpectedly advertises more than one page,
+        # do not silently save the first page as the complete detail.
+        if valid:
+            valid = single_page_response(headers, result)
+        if valid and kind in _FLEET_FIELDS:
+            records = result if isinstance(result, list) else [result]
+            valid = all(all(type(item.get(field)) is expected for field, expected in _FLEET_FIELDS[kind])
+                        for item in records)
+            if valid and kind == 'fleet_wings':
+                valid = all(len(wing['squads']) <= MAX_ITEMS and all(isinstance(squad, dict) and
+                            type(squad.get('id')) is int and isinstance(squad.get('name'), str)
+                            for squad in wing['squads']) for wing in records)
         if detail.asset_lookup and valid:
             # A lookup must never attach another item's private data to this ID.
             valid = (len(result) <= 1 and all(isinstance(item, dict) and

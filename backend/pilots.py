@@ -63,16 +63,19 @@ def role_categories(db: Database, principal: Principal, char_id: int) -> set[str
     return {row['permission'] for row in rows if row['permission'] in PILOT_CATEGORIES}
 
 
-def directory(db: Database, settings: Settings, principal: Principal, offset: int, limit: int) -> dict:
-    """List only own characters and consented characters visible to a role.
+def directory(db: Database, settings: Settings, principal: Principal, offset: int, limit: int, query: str = '') -> dict:
+    """Own and role-visible pilots; an MFA-verified admin may also find site identities.
 
-    A personal-only role must be usable without also granting corporate roster
-    access. Both the list and each later data request independently check ACLs.
+    Admin identity visibility is not a personal-data permission. Direct data
+    endpoints independently enforce the owner's consent and category role.
+    The search is local, literal and case-folded; it does not call ESI.
     """
     _admin_mfa(principal)
     now = int(time.time())
     placeholders = ','.join('?' for _ in PILOT_CATEGORIES)
-    condition = f'''c.user_id=? OR (? AND a.state='ready' AND a.consent_corporation_id IS NOT NULL
+    cte = f'''WITH candidates AS (
+                SELECT c.id,c.name,c.corporation_id,c.corporation_name,c.user_id,
+                    CASE WHEN ? AND a.state='ready' AND a.consent_corporation_id IS NOT NULL
                     AND a.consent_corporation_id=c.corporation_id
                     AND a.verified_corporation_id=c.corporation_id
                     AND a.corporation_checked_at BETWEEN ? AND ?
@@ -81,18 +84,29 @@ def directory(db: Database, settings: Settings, principal: Principal, offset: in
                                 WHERE ra.user_id=? AND rp.permission IN ({placeholders})
                                   AND (ra.corporation_id=c.corporation_id OR
                                        (ra.corporation_id IS NULL AND EXISTS
-                                           (SELECT 1 FROM corporations co WHERE co.id=c.corporation_id)))))'''
-    args = (principal.user_id, int(settings.pilot_data_enabled), now - MEMBERSHIP_TRUST_SECONDS,
-            now + 60, principal.user_id, *PILOT_CATEGORIES)
-    query = f'''FROM characters c LEFT JOIN pilot_authorizations a ON a.character_id=c.id
-                WHERE {condition}'''
+                                           (SELECT 1 FROM corporations co WHERE co.id=c.corporation_id))))
+                    THEN 1 ELSE 0 END AS role_visible
+                FROM characters c LEFT JOIN pilot_authorizations a ON a.character_id=c.id
+              )'''
+    condition = '''FROM candidates WHERE (user_id=? OR role_visible=1 OR ?)
+                   AND (?='' OR instr(casefold(name),?)>0 OR instr(CAST(id AS TEXT),?)>0)'''
+    needle = query.strip().casefold()
+    args = (int(settings.pilot_data_enabled), now - MEMBERSHIP_TRUST_SECONDS,
+            now + 60, principal.user_id, *PILOT_CATEGORIES, principal.user_id,
+            int(principal.is_admin), needle, needle, needle)
     with db.connection() as conn:
+        # SQLite's built-in lower() handles only ASCII. Names can be Unicode.
+        conn.create_function('casefold', 1, lambda text: (text or '').casefold(), deterministic=True)
         conn.execute('BEGIN')
-        total = conn.execute(f'SELECT COUNT(*) {query}', args).fetchone()[0]
-        rows = conn.execute(f'''SELECT c.id,c.name,c.corporation_id,c.corporation_name,c.user_id {query}
-                                ORDER BY c.name COLLATE NOCASE,c.id LIMIT ? OFFSET ?''', (*args, limit, offset)).fetchall()
-    items = [{'id': row['id'], 'name': row['name'], 'corporation_id': row['corporation_id'],
-              'corporation_name': row['corporation_name'], 'owned': row['user_id'] == principal.user_id} for row in rows]
+        total = conn.execute(f'{cte} SELECT COUNT(*) {condition}', args).fetchone()[0]
+        rows = conn.execute(f'''{cte} SELECT * {condition}
+                                ORDER BY name COLLATE NOCASE,id LIMIT ? OFFSET ?''', (*args, limit, offset)).fetchall()
+    items = []
+    for row in rows:
+        owned = row['user_id'] == principal.user_id
+        items.append({'id': row['id'], 'name': row['name'], 'corporation_id': row['corporation_id'],
+                      'corporation_name': row['corporation_name'], 'owned': owned,
+                      'visibility': 'owner' if owned else 'role' if row['role_visible'] else 'site_admin'})
     return {'items': browser_numbers(items), 'total': total, 'offset': offset}
 
 
@@ -125,10 +139,18 @@ def pilot_context(db: Database, principal: Principal, char_id: int) -> dict:
             item = json.loads(row['data'])
         except (ValueError, TypeError):
             item = {}
-        return {'id': char_id, 'name': str(item.get('name') or f'Персонаж #{char_id}')[:200],
+        # SSO-confirmed names can fill a missing ESI universe/names result.
+        # This changes presentation only, not the roster or membership check.
+        return {'id': char_id, 'name': str(item.get('name') or (char['name'] if char else '') or f'Персонаж #{char_id}')[:200],
                 'corporation_id': row['corporation_id'], 'corporation_name': corp_names.get(row['corporation_id']),
                 'owned': False, 'linked': bool(char), 'observed_at': row['observed_at']}
-    # Do not reveal whether another user's character exists.
+    if char and principal.is_admin:
+        # The same MFA-protected admin can already see these identities in
+        # /api/admin/users. Do not grant a single private category here.
+        return {'id': char_id, 'name': char['name'], 'corporation_id': char['corporation_id'],
+                'corporation_name': char['corporation_name'], 'owned': False, 'linked': True,
+                'site_identity_only': True}
+    # Do not reveal whether another user's character exists to other users.
     raise HTTPException(404, 'Пилот не найден или недоступен')
 
 

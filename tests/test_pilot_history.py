@@ -388,3 +388,70 @@ def test_object_snapshots_with_no_required_fields_allow_empty_objects(archive, m
     monkeypatch.setattr(sso, 'esi_get', lambda *_: ({}, {}))
     result = pilot_sync.collect(archive.state.settings, 1, PILOT_MODULES[key], 'token')
     assert result[0] == {} and result[1]
+
+
+@pytest.mark.parametrize('timestamp', ['2025-01-01T00:00:00Z', None])
+def test_cursor_duplicates_do_not_require_distinct_timestamps(archive, timestamp):
+    module = PILOT_MODULES['campaigns']
+    identifier = '12345678-1234-4234-8234-123456789012'
+    def item(value):
+        result = {'id': identifier, 'value': value}
+        if timestamp is not None:
+            result['last_modified'] = timestamp
+        return result
+    save(archive, module, ([item('stored')], True, '', 0, None))
+    rows = pilot_sync._CursorRecords()
+    rows.add_forward([item('newer observation')])
+    rows.add_before([item('older overlap')])
+    save(archive, module, (rows, False, '', 0, {'after': 'a', 'before': 'b'}))
+    assert read_records(archive, module.key)[0]['value'] == 'newer observation'
+
+
+def test_pilot_history_and_checkpoint_rollback_together_on_write_failure(archive):
+    module = PILOT_MODULES['journal']
+    old = {'id': 1, 'date': '2025-01-01T00:00:00Z', 'amount': 1}
+    save(archive, module, ([old], True, '', 0, None))
+    with archive.state.db.connection() as conn:
+        conn.execute("""CREATE TRIGGER reject_pilot_history BEFORE INSERT ON pilot_history
+                        WHEN NEW.record_id='2' BEGIN SELECT RAISE(ABORT, 'simulated failure'); END""")
+    with pytest.raises(Exception):
+        save(archive, module, ([{'id': 1, 'date': old['date'], 'amount': 9},
+                                {'id': 2, 'date': '2025-01-02T00:00:00Z', 'amount': 2}],
+                               False, 'partial', 0, {'page': 3}))
+    assert read_records(archive, module.key) == [old]
+    with archive.state.db.connection() as conn:
+        row = conn.execute("SELECT complete,backfill_state FROM pilot_snapshots WHERE character_id=1 AND module='journal'").fetchone()
+        assert row['complete'] and row['backfill_state'] is None
+
+
+@pytest.mark.parametrize('key,payload', [
+    ('online', {'online': True}),
+    ('wallet', 123.0),
+    ('orders', [{'order_id': 1}]),
+    ('mail', []),
+    ('transactions', []),
+    ('calendar', []),
+    ('campaigns', {'objectives': [], 'cursor': {}}),
+])
+def test_single_response_rejects_unexpected_page_count(archive, monkeypatch, key, payload):
+    module = PILOT_MODULES[key]
+    monkeypatch.setattr(sso, 'esi_get', lambda *_args, **_kwargs: (payload, {'X-Pages': '2'}))
+    with pytest.raises(sso.ExternalError) as exc:
+        pilot_sync.collect(archive.state.settings, 1, module, 'token')
+    assert exc.value.cache_until >= int(time.time()) + module.ttl - 2
+
+
+def test_later_cursor_response_with_unexpected_pages_discards_whole_batch(archive, monkeypatch):
+    calls = []
+    def esi(_settings, _path, _token, params):
+        calls.append(params)
+        if params is None:
+            return [{'mail_id': i} for i in range(100, 50, -1)], {}
+        return [], {'x-pages': '2'}
+    monkeypatch.setattr(sso, 'esi_get', esi)
+    module = PILOT_MODULES['mail']
+    with pytest.raises(sso.ExternalError) as caught:
+        pilot_sync.collect(archive.state.settings, 1, module, 'token')
+    assert len(calls) == 2
+    assert caught.value.cache_until >= int(time.time()) + module.ttl - 2
+    assert read_records(archive, 'mail') == []

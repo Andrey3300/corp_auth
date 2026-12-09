@@ -13,7 +13,8 @@ from html.parser import HTMLParser
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from .cache import cache_deadline
+from .cache import cache_deadline, single_page_response
+from .chronology import chronological_key
 from .config import Settings
 from .db import Database, dump
 from .pilot_catalog import (HISTORY_DATES, HISTORY_IDENTITIES, MEMBERSHIP_TRUST_SECONDS,
@@ -113,7 +114,7 @@ def _sort_key(module: PilotModule, item: dict) -> str:
     for field in HISTORY_DATES.get(module.key, ('date',)):
         value = item.get(field)
         if isinstance(value, str) and value:
-            return value[:64]
+            return chronological_key(value)
     value = item.get(module.identity)
     return f'{value:020d}' if isinstance(value, int) and not isinstance(value, bool) and value > 0 else ''
 
@@ -138,6 +139,10 @@ def collect(settings: Settings, character_id: int, module: PilotModule, token: s
         data, headers = sso.esi_get(settings, path, token, params)
         had_response = True
         cache_until = max(cache_until, cache_deadline(headers, time.time()))
+        # Cursor feeds use their own tokens, not X-Pages. An unexpected page
+        # count must not be mistaken for a fully consumed cursor response.
+        if module.kind != 'pages' and not single_page_response(headers, data):
+            raise sso.ExternalError('ESI вернул неожиданное число страниц; прежние данные сохранены.')
         return data, headers
 
     try:
@@ -380,7 +385,7 @@ def collect(settings: Settings, character_id: int, module: PilotModule, token: s
             next_progress = {'started': started, 'after': after, 'before': before, 'done': done}
         else:
             params = {'include_completed': 'true'} if module.key == 'industry' else None
-            data, _headers = request(params)
+            data, headers = request(params)
             valid = ((module.kind == 'list' and isinstance(data, list)) or
                      (module.kind == 'object' and isinstance(data, dict)) or
                      (module.kind == 'scalar' and isinstance(data, (int, float)) and not isinstance(data, bool) and math.isfinite(data)))
@@ -737,7 +742,7 @@ def mail_body(db: Database, settings: Settings, character_id: int, mail_id: int)
     try:
         token = sso.refresh_pilot(settings, db, character_id, 'esi-mail.read_mail.v1')
         data, headers = sso.esi_get(settings, f'/characters/{character_id}/mail/{mail_id}', token)
-        if not isinstance(data, dict) or not isinstance(data.get('body'), str):
+        if not isinstance(data, dict) or not isinstance(data.get('body'), str) or not single_page_response(headers, data):
             raise sso.ExternalError('ESI вернул неполное содержимое письма.', successful_response=True,
                                     cache_until=cache_deadline(headers, time.time()))
         result = {'subject': str(data.get('subject') or '')[:1000], 'body': plain_mail(data['body']),

@@ -29,6 +29,9 @@ class Settings:
     start_worker: bool = True
     # Opt in only after registering the displayed scopes and securing the site.
     pilot_data_enabled: bool = False
+    # Corporate extensions can expose sensitive corporation-wide data and
+    # request extra SSO scopes. They remain disabled on existing installations.
+    corporate_extended_enabled: bool = False
 
     @property
     def mode(self) -> str:
@@ -62,6 +65,7 @@ class Settings:
             user_agent=os.getenv('ESI_USER_AGENT', 'Korpus-EVE/0.1 (contact: configure ESI_USER_AGENT)'),
             start_worker=os.getenv('DISABLE_WORKER', '0') != '1',
             pilot_data_enabled=os.getenv('PILOT_DATA_ENABLED', '0') == '1',
+            corporate_extended_enabled=os.getenv('CORPORATE_EXTENDED_ENABLED', '0') == '1',
         )
         settings.validate()
         return settings

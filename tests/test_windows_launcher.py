@@ -84,6 +84,38 @@ def test_launcher_uses_dotenv_not_inherited_settings_or_worker_flags(tmp_path):
             assert value not in result.stdout + result.stderr
 
 
+def test_launcher_extension_opt_in_comes_only_from_dotenv(tmp_path):
+    launcher = copy_launcher_and_backend(tmp_path)
+    # Inspect Settings at the point the launcher starts the server. A stale
+    # PowerShell environment must not silently enable additional scopes or data.
+    stub = '''
+import runpy, sys, types
+launcher, expected = sys.argv[1], sys.argv[2] == "1"
+uvicorn = types.ModuleType("uvicorn")
+def run(*args, **kwargs):
+    from backend.config import Settings
+    settings = Settings.from_env()
+    assert settings.pilot_data_enabled is expected
+    assert settings.corporate_extended_enabled is expected
+    print("EXPECTED_FLAGS")
+uvicorn.run = run
+sys.modules["uvicorn"] = uvicorn
+sys.argv = [launcher]
+runpy.run_path(launcher, run_name="__main__")
+'''
+    for configured, inherited, expected in ((None, '1', '0'), ('0', '1', '0'), ('1', '0', '1')):
+        overrides = {} if configured is None else {
+            'PILOT_DATA_ENABLED': configured, 'CORPORATE_EXTENDED_ENABLED': configured,
+        }
+        (tmp_path / '.env').write_text(env_text(**overrides), encoding='utf-8')
+        result = subprocess.run([sys.executable, '-c', stub, str(launcher), expected],
+                                cwd=launcher.parent, env=dict(os.environ, PILOT_DATA_ENABLED=inherited,
+                                                              CORPORATE_EXTENDED_ENABLED=inherited),
+                                capture_output=True, text=True, timeout=20)
+        assert result.returncode == 0, result.stderr
+        assert 'EXPECTED_FLAGS' in result.stdout
+
+
 def test_launcher_starts_one_loopback_worker_without_access_logs(tmp_path):
     launcher = copy_launcher_and_backend(tmp_path)
     (tmp_path / '.env').write_text(env_text(), encoding='utf-8')

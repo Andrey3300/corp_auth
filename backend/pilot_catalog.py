@@ -143,6 +143,12 @@ PILOT_DETAILS = {d.key: d for d in (
     # structure; we never enumerate or query an arbitrary browser-provided ID.
     PilotDetail('asset_structure', 'Структура размещения', 'assets', '/universe/structures/{id}', 'location_id', 'object',
                 when_field='location_type', when_value='other', auto=False, scope='esi-universe.read_structures.v1'),
+    # Only the fleet_id from the pilot's already-consented current fleet is
+    # usable. ESI can additionally require an appropriate in-game fleet role.
+    # Never enumerate fleet IDs or poll rapidly changing fleet membership.
+    PilotDetail('fleet_info', 'Настройки флота', 'fleet', '/fleets/{id}', 'fleet_id', 'object', auto=False, ttl=60),
+    PilotDetail('fleet_members', 'Участники флота', 'fleet', '/fleets/{id}/members', 'fleet_id', 'list', auto=False, ttl=60),
+    PilotDetail('fleet_wings', 'Крылья и отряды', 'fleet', '/fleets/{id}/wings', 'fleet_id', 'list', auto=False, ttl=60),
     PilotDetail('contract_items', 'Предметы контракта', 'contracts', 'contracts/{id}/items', 'contract_id', 'list'),
     PilotDetail('contract_bids', 'Ставки аукциона', 'contracts', 'contracts/{id}/bids', 'contract_id', 'list', when_field='type', when_value='auction'),
     PilotDetail('calendar_event', 'Подробности события', 'calendar', 'calendar/{id}', 'event_id', 'object'),

@@ -7,6 +7,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from .chronology import chronological_key
+
 SCHEMA = '''
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS users (
@@ -150,6 +152,21 @@ CREATE TABLE IF NOT EXISTS pilot_detail_versions (
 );
 CREATE INDEX IF NOT EXISTS pilot_detail_versions_order
     ON pilot_detail_versions(character_id,kind,record_id,id DESC);
+-- Public ESI identity/history can also be viewed for an unlinked roster member,
+-- so this cache deliberately has no characters FK. It does not grant personal
+-- access and is removed when the site character is unlinked or a vanished
+-- roster-only character is no longer present in any stored roster.
+CREATE TABLE IF NOT EXISTS pilot_public_cache (
+    character_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    data_encrypted TEXT,
+    status TEXT NOT NULL DEFAULT 'waiting',
+    last_success INTEGER,
+    last_attempt_at INTEGER,
+    next_allowed_at INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    PRIMARY KEY (character_id,kind)
+);
 -- A bounded one-time scan adds records archived by older builds to the detail
 -- queue. New records are enqueued atomically when their parent is saved.
 CREATE TABLE IF NOT EXISTS pilot_detail_backfills (
@@ -200,6 +217,51 @@ CREATE TABLE IF NOT EXISTS records (
     PRIMARY KEY (corporation_id, module, record_id)
 );
 CREATE INDEX IF NOT EXISTS records_module ON records(corporation_id, module);
+-- On-demand corporate contract contents. Parent IDs must still exist in the
+-- retained corporate contract records; no arbitrary ESI enumeration.
+CREATE TABLE IF NOT EXISTS corporate_contract_details (
+    corporation_id INTEGER NOT NULL REFERENCES corporations(id) ON DELETE CASCADE,
+    contract_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'waiting',
+    data_encrypted TEXT,
+    last_success INTEGER,
+    last_attempt_at INTEGER,
+    next_allowed_at INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    retry_source_after INTEGER,
+    PRIMARY KEY (corporation_id,contract_id,kind)
+);
+-- Opt-in sensitive corporate extensions: encrypted snapshots and observed
+-- history are separate from legacy corporate records and personal data.
+CREATE TABLE IF NOT EXISTS corporate_extended_snapshots (
+    corporation_id INTEGER NOT NULL REFERENCES corporations(id) ON DELETE CASCADE,
+    module TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'waiting',
+    data_encrypted TEXT,
+    complete INTEGER NOT NULL DEFAULT 0,
+    last_success INTEGER,
+    last_attempt_at INTEGER,
+    next_allowed_at INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    source_character_id INTEGER,
+    progress_encrypted TEXT,
+    last_snapshot_count INTEGER,
+    retry_source_after INTEGER,
+    PRIMARY KEY (corporation_id,module)
+);
+CREATE TABLE IF NOT EXISTS corporate_extended_history (
+    corporation_id INTEGER NOT NULL,
+    module TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    sort_key TEXT NOT NULL DEFAULT '',
+    data_encrypted TEXT NOT NULL,
+    observed_at INTEGER NOT NULL,
+    PRIMARY KEY (corporation_id,module,record_id),
+    FOREIGN KEY (corporation_id,module) REFERENCES corporate_extended_snapshots(corporation_id,module) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS corporate_extended_history_order
+    ON corporate_extended_history(corporation_id,module,sort_key DESC,record_id DESC);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     corporation_id INTEGER NOT NULL REFERENCES corporations(id) ON DELETE CASCADE,
@@ -333,6 +395,16 @@ class Database:
             ]
             # A metadata marker prevents deleted default roles from reappearing.
             conn.execute('CREATE TABLE IF NOT EXISTS app_metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
+            if not conn.execute("SELECT 1 FROM app_metadata WHERE key='history_chronology_v1'").fetchone():
+                # Older releases stored RFC 3339 text verbatim, which orders
+                # fractions and timezone offsets incorrectly. Normalize only
+                # date-like sort metadata; encrypted contents and IDs stay put.
+                # Both tables and the marker commit together, or all roll back.
+                conn.create_function('chronological_key', 1, chronological_key, deterministic=True)
+                for table in ('pilot_history', 'corporate_extended_history'):
+                    conn.execute(f"UPDATE {table} SET sort_key=chronological_key(sort_key) "
+                                 "WHERE substr(sort_key,5,1)='-' AND substr(sort_key,8,1)='-'")
+                conn.execute("INSERT INTO app_metadata(key,value) VALUES('history_chronology_v1','1')")
             if not conn.execute("SELECT 1 FROM app_metadata WHERE key='roles_initialized'").fetchone():
                 for role_id, name, permissions in templates:
                     conn.execute('INSERT OR IGNORE INTO roles(id,name,created_at) VALUES(?,?,?)', (role_id, name, int(time.time())))

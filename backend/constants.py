@@ -1,7 +1,8 @@
 # Shared with frontend/src/backendCompatibility.js; identifies the running build.
-APP_BUILD = 'korpus-pilot-1'
+APP_BUILD = 'korpus-pilot-2'
 
 from .pilot_catalog import PILOT_PERMISSIONS
+from .corporate_catalog import EXTENDED_PERMISSIONS
 
 MEMBERS_SCOPE = 'esi-corporations.read_corporation_membership.v1'
 CONTRACTS_SCOPE = 'esi-contracts.read_corporation_contracts.v1'
@@ -27,7 +28,7 @@ MODULE_TTL = {'members': 3600, 'contracts': 900, 'citadels': 3600, 'pos': 3600,
 MODULE_PERMISSIONS = {'members': 'members', 'contracts': 'contracts', 'citadels': 'structures',
                       'pos': 'structures', 'wallets': 'finance', 'journal': 'finance',
                       'transactions': 'finance'}
-CORPORATE_PERMISSIONS = ('members', 'contracts', 'structures', 'finance')
+CORPORATE_PERMISSIONS = ('members', 'contracts', 'structures', 'finance') + EXTENDED_PERMISSIONS
 # Personal permissions are independent of corporate modules, including members.
 PERMISSIONS = CORPORATE_PERMISSIONS + PILOT_PERMISSIONS
 ESI_COMPATIBILITY_DATE = '2026-11-19'

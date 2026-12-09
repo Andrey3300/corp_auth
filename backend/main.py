@@ -16,10 +16,11 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
-from . import pilots, pilot_details, pilot_sync, sso, sync
+from . import corporate_contracts, corporate_sync, pilots, pilot_details, pilot_sync, public_pilots, sso, sync
 from .build import frontend_build_error
 from .config import ROOT, Settings
 from .constants import APP_BUILD, CORPORATE_PERMISSIONS, MODULE_PERMISSIONS, MODULE_SCOPES, PERMISSIONS
+from .corporate_catalog import EXTENDED_CATEGORIES, EXTENDED_MODULES, EXTENDED_SCOPES, disclosure as corporate_disclosure
 from .db import Database, audit, dump
 from .pilot_catalog import PILOT_DETAILS, PILOT_SCOPES, disclosure
 from .security import (FLOW_COOKIE, SESSION_COOKIE, Principal, create_session, csrf_for,
@@ -69,10 +70,15 @@ def character_dict(row) -> dict:
 
 def session_payload(request: Request, principal: Principal | None) -> dict:
     settings: Settings = request.app.state.settings
+    corporate_scopes = set(MODULE_SCOPES.values())
+    if settings.corporate_extended_enabled:
+        corporate_scopes.update(EXTENDED_SCOPES)
     result = {'mode': settings.mode, 'build': APP_BUILD, 'sso_configured': settings.sso_configured,
               'pilot_data_enabled': settings.pilot_data_enabled,
+              'corporate_extended_enabled': settings.corporate_extended_enabled,
               'pilot_disclosure': disclosure() if settings.pilot_data_enabled else [],
-              'corporate_scopes': sorted(set(MODULE_SCOPES.values())) if settings.pilot_data_enabled else [],
+              'corporate_disclosure': corporate_disclosure() if settings.corporate_extended_enabled else [],
+              'corporate_scopes': sorted(corporate_scopes) if (settings.pilot_data_enabled or settings.corporate_extended_enabled) else [],
               'authenticated': bool(principal), 'user': None, 'characters': [], 'csrf': None}
     if not principal:
         return result
@@ -161,6 +167,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 pass
             stop.wait(60)
 
+    def corporate_extended_worker():
+        if stop.wait(15):
+            return
+        while not stop.is_set():
+            try:
+                with db.connection() as conn:
+                    corps = [row['id'] for row in conn.execute('SELECT id FROM corporations ORDER BY id')]
+                for corp_id in corps:
+                    if stop.is_set():
+                        return
+                    try:
+                        corporate_sync.sync_corporation(db, settings, corp_id)
+                    except Exception:
+                        # Do not log corporate data, tokens, or ESI URLs.
+                        continue
+            except Exception:
+                pass
+            stop.wait(60)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         threads = []
@@ -168,6 +193,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             threads.append(threading.Thread(target=worker, name='esi-sync', daemon=True))
             if settings.pilot_data_enabled:
                 threads.append(threading.Thread(target=pilot_worker, name='pilot-esi-sync', daemon=True))
+            if settings.corporate_extended_enabled:
+                threads.append(threading.Thread(target=corporate_extended_worker, name='corporate-extra-sync', daemon=True))
             for thread in threads:
                 thread.start()
         yield
@@ -247,9 +274,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(400, 'Выберите разрешения для источника')
             scopes = sorted({MODULE_SCOPES[name] for name in payload.modules})
         if settings.pilot_data_enabled and not payload.basic:
-            # One disclosed read-only request. Corporate scopes are included so
-            # authorizing a pilot cannot silently narrow an existing corp source.
-            scopes = sorted(set(PILOT_SCOPES) | set(MODULE_SCOPES.values()))
+            # Full disclosed request. Extensions are included only after a
+            # separate server opt-in and registration of their CCP scopes.
+            scopes = set(PILOT_SCOPES) | set(MODULE_SCOPES.values())
+            if settings.corporate_extended_enabled:
+                scopes.update(EXTENDED_SCOPES)
+            scopes = sorted(scopes)
+        elif payload.purpose == 'source' and settings.corporate_extended_enabled:
+            # With personal sync off, sources still explicitly approve every
+            # enabled corporate section at once. No write scopes are requested.
+            scopes = sorted(set(MODULE_SCOPES.values()) | set(EXTENDED_SCOPES))
         url, state = sso.authorization_url(settings, db, payload.purpose,
                                            principal.user_id if principal and payload.purpose != 'login' else None,
                                            principal.session_hash if principal and payload.purpose != 'login' else None,
@@ -288,7 +322,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         # successful callbacks restore only the appropriate rows.
                         with db.connection() as conn:
                             conn.execute('BEGIN IMMEDIATE')
-                            source_before = conn.execute('SELECT state FROM sources WHERE character_id=?', (character_id,)).fetchone()
+                            source_before = conn.execute('SELECT state,scopes FROM sources WHERE character_id=?', (character_id,)).fetchone()
                             pilot_before = conn.execute('SELECT state FROM pilot_authorizations WHERE character_id=?', (character_id,)).fetchone()
                             conn.execute("UPDATE sources SET state='reauthorize',last_error=? WHERE character_id=?",
                                          ('Новая авторизация не завершена; повторите подключение источника.', character_id))
@@ -382,6 +416,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                          (character_id, corp_id, encrypted, dump(claims['scopes']), 'ready', None, now))
                             # Keep existing error cooldowns; only a missing-source state is unblocked.
                             conn.execute("UPDATE sync_states SET next_allowed_at=0 WHERE corporation_id=? AND status='no_source'", (corp_id,))
+                            conn.execute("UPDATE corporate_extended_snapshots SET next_allowed_at=0 WHERE corporation_id=? AND status='no_source'", (corp_id,))
+                            conn.execute("UPDATE corporate_contract_details SET next_allowed_at=0 WHERE corporation_id=? AND status='no_source'", (corp_id,))
                             audit(conn, user_id, 'source.authorized', f'character={character_id}; corporation={corp_id}')
                             status = 'source'
                         if personal_requested:
@@ -393,8 +429,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             # login never silently removes existing corporate scopes.
                             conn.execute('UPDATE sources SET refresh_token_encrypted=?,scopes=?,updated_at=? WHERE character_id=?',
                                          (encrypted, dump(claims['scopes']), now, character_id))
-                            if flow['purpose'] == 'source' or (source_before and source_before['state'] == 'ready'):
+                            if flow['purpose'] == 'source':
                                 conn.execute("UPDATE sources SET state='ready',last_error=NULL WHERE character_id=?", (character_id,))
+                            elif source_before and source_before['state'] == 'ready':
+                                # A prior source may have broader scopes (for
+                                # example after an extension was disabled). A
+                                # normal pilot login must not silently claim that
+                                # the narrowed source still has those rights.
+                                if set(json.loads(source_before['scopes'])).issubset(claims['scopes']):
+                                    conn.execute("UPDATE sources SET state='ready',last_error=NULL WHERE character_id=?", (character_id,))
+                                else:
+                                    conn.execute("UPDATE sources SET state='reauthorize',last_error=? WHERE character_id=?",
+                                                 ('Новая авторизация не содержит прежние права источника; проверьте настройки и подключите его заново.', character_id))
                             conn.execute('''INSERT INTO pilot_authorizations(character_id,refresh_token_encrypted,scopes,state,
                                          consent_corporation_id,verified_corporation_id,corporation_checked_at,updated_at) VALUES(?,?,?,?,?,?,?,?)
                                          ON CONFLICT(character_id) DO UPDATE SET refresh_token_encrypted=excluded.refresh_token_encrypted,
@@ -430,8 +476,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get('/api/pilots')
     def pilot_directory(request: Request, offset: int = Query(default=0, ge=0, le=1000000000),
-                        limit: int = Query(default=50, ge=1, le=200)):
-        return pilots.directory(db, settings, get_principal(request), offset, limit)
+                        limit: int = Query(default=50, ge=1, le=200),
+                        q: str = Query(default='', max_length=100)):
+        return pilots.directory(db, settings, get_principal(request), offset, limit, q)
 
     @app.get('/api/pilots/{char_id}')
     def pilot_profile(char_id: int, request: Request):
@@ -452,6 +499,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(503, exc.message) from exc
         pilots.pilot_context(db, get_principal(request), char_id)
         return Response(image, media_type=media_type)
+
+    @app.post('/api/pilots/{char_id}/public/{kind}')
+    def pilot_public(char_id: int, kind: str, request: Request):
+        valid_id(char_id)
+        principal = get_principal(request)
+        require_csrf(request, principal)
+        if kind not in public_pilots.PUBLIC_KINDS:
+            raise HTTPException(404, 'Раздел не найден')
+        with sso.source_lock(char_id):
+            principal = get_principal(request)
+            require_csrf(request, principal)
+            pilots.pilot_context(db, principal, char_id)
+            try:
+                result = public_pilots.load(db, settings, char_id, kind)
+            except sso.ExternalError as exc:
+                status = exc.status if exc.status in (403, 404, 429) else 503
+                raise HTTPException(status, exc.message) from exc
+            # A role, roster entry, session or MFA could change while ESI waits.
+            principal = get_principal(request)
+            require_csrf(request, principal)
+            pilots.pilot_context(db, principal, char_id)
+            return pilots.browser_numbers(result)
 
     @app.get('/api/pilots/{char_id}/data/{module}')
     def pilot_data(char_id: int, module: str, request: Request,
@@ -513,6 +582,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # revoke a CCP-wide grant that may also run a corporate source.
             sso.mark_personal_removal(conn, char_id)
             conn.execute('DELETE FROM pilot_authorizations WHERE character_id=?', (char_id,))
+            # Also clear the optional public cache; it may be fetched again only
+            # by a user who can still see this character's site identity.
+            conn.execute('DELETE FROM pilot_public_cache WHERE character_id=?', (char_id,))
             conn.execute('DELETE FROM app_metadata WHERE key IN (?,?,?,?,?)',
                          (f'pilot_corp_retry:{char_id}', f'pilot_mail_next:{char_id}', f'pilot_detail_next:{char_id}',
                           f'pilot_detail_turn:{char_id}', f'pilot_error_pause:{char_id}'))
@@ -669,19 +741,124 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(404, 'Корпорация не найдена')
             state = conn.execute('SELECT * FROM sync_states WHERE corporation_id=? AND module=?', (corp_id, module)).fetchone()
             rows = conn.execute('SELECT record_id,data,observed_at FROM records WHERE corporation_id=? AND module=?', (corp_id, module)).fetchall()
-            connected = {str(r['id']) for r in conn.execute('SELECT id FROM characters').fetchall()} if module == 'members' else set()
+            connected = {str(r['id']): r['name'] for r in conn.execute('SELECT id,name FROM characters').fetchall()} if module == 'members' else {}
         result = []
+        unresolved_names = 0
         for row in rows:
             item = json.loads(row['data'])
             item['_observed_at'] = row['observed_at']
             if module == 'members':
                 item['linked_to_site'] = row['record_id'] in connected
+                # Match an SSO identity only by the exact character ID. Keep
+                # both names searchable if a rename or stale cache makes them
+                # differ; neither the alias nor the fallback adds roster rows.
+                site_name = connected.get(row['record_id'])
+                if site_name:
+                    item['site_name'] = site_name
+                if item.get('name'):
+                    item['name_source'] = 'esi'
+                elif site_name:
+                    item['name'] = site_name
+                    item['name_source'] = 'site'
+                else:
+                    item['name_source'] = 'unresolved'
+                    unresolved_names += 1
             if module == 'contracts' and state and state['last_success']:
                 # Older databases may predate explicit snapshot markers.
                 if not isinstance(item.get('_archived'), bool):
                     item['_archived'] = row['observed_at'] < state['last_success']
             result.append(item)
-        return {'items': result, 'state': state_dict(state)}
+        response = {'items': result, 'state': state_dict(state)}
+        if module == 'members':
+            response['unresolved_names'] = unresolved_names
+        return pilots.browser_numbers(response)
+
+    @app.post('/api/corporations/{corp_id}/contracts/{contract_id}/{kind}')
+    def corporate_contract_detail(corp_id: int, contract_id: int, kind: str, request: Request,
+                                  offset: int = Query(default=0, ge=0, le=1000000000),
+                                  limit: int = Query(default=50, ge=1, le=200)):
+        valid_id(corp_id)
+        valid_id(contract_id)
+        principal = get_principal(request)
+        require_csrf(request, principal)
+        require_permission(request, principal, corp_id, 'contracts')
+        if kind not in corporate_contracts.KINDS:
+            raise HTTPException(404, 'Подробности недоступны')
+        try:
+            result = corporate_contracts.load(db, settings, corp_id, contract_id, kind)
+        except sso.ExternalError as exc:
+            status = exc.status if exc.status in (403, 404, 429) else 403 if exc.status == 401 else 503
+            raise HTTPException(status, exc.message) from exc
+        # A session, corporate role or parent contract can disappear during ESI.
+        principal = get_principal(request)
+        require_csrf(request, principal)
+        require_permission(request, principal, corp_id, 'contracts')
+        try:
+            corporate_contracts.require_parent(db, corp_id, contract_id, kind)
+        except sso.ExternalError as exc:
+            raise HTTPException(404, exc.message) from exc
+        if result['items'] is not None:
+            with db.connection() as conn:
+                current = conn.execute('''SELECT status,data_encrypted IS NOT NULL AS has_data FROM corporate_contract_details
+                                          WHERE corporation_id=? AND contract_id=? AND kind=?''',
+                                       (corp_id, contract_id, kind)).fetchone()
+                if not current or not current['has_data'] or current['status'] == 'forbidden':
+                    raise HTTPException(404, 'Подробности недоступны')
+                audit(conn, principal.user_id, 'corporate.contract_detail_viewed',
+                      f'corporation={corp_id}; contract={contract_id}; section={kind}')
+            result['total'] = len(result['items'])
+            result['items'] = result['items'][offset:offset + limit]
+        else:
+            result['total'] = None
+        result['offset'] = offset
+        return pilots.browser_numbers(result)
+
+    @app.get('/api/corporations/{corp_id}/extended')
+    def corporate_extended_catalog(corp_id: int, request: Request):
+        valid_id(corp_id)
+        principal = get_principal(request)
+        permissions = accessible_permissions(db, principal, corp_id)
+        if not permissions.intersection(EXTENDED_CATEGORIES):
+            raise HTTPException(403, 'Нет доступа к дополнительным разделам')
+        with db.connection() as conn:
+            if not conn.execute('SELECT 1 FROM corporations WHERE id=?', (corp_id,)).fetchone():
+                raise HTTPException(404, 'Корпорация не найдена')
+        sections = corporate_sync.categories(db, corp_id, permissions) if settings.corporate_extended_enabled else []
+        current = accessible_permissions(db, get_principal(request), corp_id)
+        if not current.intersection(EXTENDED_CATEGORIES):
+            raise HTTPException(403, 'Нет доступа к дополнительным разделам')
+        # Revoke metadata for a category if its role changed during the read.
+        sections = [section for section in sections if section['id'] in current]
+        return {'enabled': settings.corporate_extended_enabled, 'categories': sections}
+
+    @app.get('/api/corporations/{corp_id}/extended/{key}')
+    def corporate_extended_data(corp_id: int, key: str, request: Request,
+                                offset: int = Query(default=0, ge=0, le=1000000000),
+                                limit: int = Query(default=100, ge=1, le=200)):
+        valid_id(corp_id)
+        module = EXTENDED_MODULES.get(key)
+        if not settings.corporate_extended_enabled or not module:
+            raise HTTPException(404, 'Раздел не найден')
+        principal = get_principal(request)
+        require_permission(request, principal, corp_id, module.category)
+        with db.connection() as conn:
+            if not conn.execute('SELECT 1 FROM corporations WHERE id=?', (corp_id,)).fetchone():
+                raise HTTPException(404, 'Корпорация не найдена')
+        try:
+            result = corporate_sync.module_data(db, settings, corp_id, module, offset, limit)
+        except sso.ExternalError as exc:
+            raise HTTPException(503, exc.message) from exc
+        # Check both the session and the category again after decryption.
+        principal = get_principal(request)
+        require_permission(request, principal, corp_id, module.category)
+        if result['items'] is not None:
+            with db.connection() as conn:
+                state = conn.execute('''SELECT status,data_encrypted IS NOT NULL AS has_data FROM corporate_extended_snapshots
+                                        WHERE corporation_id=? AND module=?''', (corp_id, key)).fetchone()
+                if not state or not state['has_data'] or state['status'] == 'forbidden':
+                    raise HTTPException(404, 'Раздел недоступен')
+                audit(conn, principal.user_id, 'corporate.extended_viewed', f'corporation={corp_id}; section={key}')
+        return pilots.browser_numbers(result)
 
     @app.get('/api/corporations/{corp_id}/events')
     def events(corp_id: int, request: Request):
@@ -708,6 +885,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(404, 'Корпорация не найдена')
             audit(conn, principal.user_id, 'sync.requested', f'corporation={corp_id}')
         tasks.add_task(sync.sync_corporation, db, settings, corp_id)
+        if settings.corporate_extended_enabled:
+            tasks.add_task(corporate_sync.sync_corporation, db, settings, corp_id)
         return {'ok': True, 'message': 'Синхронизация запущена; интервалы кеша ESI соблюдаются.'}
 
     @app.post('/api/me/characters/{char_id}/primary')
@@ -747,6 +926,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             count = conn.execute('SELECT COUNT(*) AS n FROM characters WHERE user_id=?', (principal.user_id,)).fetchone()['n']
             sso.mark_personal_removal(conn, char_id)
             conn.execute('DELETE FROM characters WHERE id=?', (char_id,))
+            conn.execute('DELETE FROM pilot_public_cache WHERE character_id=?', (char_id,))
             conn.execute('DELETE FROM app_metadata WHERE key IN (?,?,?,?,?)',
                          (f'pilot_corp_retry:{char_id}', f'pilot_mail_next:{char_id}', f'pilot_detail_next:{char_id}',
                           f'pilot_detail_turn:{char_id}', f'pilot_error_pause:{char_id}'))
@@ -763,6 +943,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if count == 1:
             response.delete_cookie(SESSION_COOKIE, path='/', secure=settings.secure_cookie, httponly=True, samesite='lax')
         return response
+
+    @app.get('/api/admin/corporations/{corp_id}/roster-search')
+    def admin_roster_search(corp_id: int, request: Request, q: str = Query(min_length=2, max_length=100),
+                            offset: int = Query(default=0, ge=0, le=1000000000),
+                            limit: int = Query(default=30, ge=1, le=100)):
+        """Compare locally registered identities with one *stored* ESI roster.
+
+        Only the MFA-verified administrator may see site identities outside a
+        corporation. No ESI request, inferred membership or personal data is
+        involved. The timestamp says how old the comparison is.
+        """
+        valid_id(corp_id)
+        require_admin(get_principal(request))
+        needle = q.strip().casefold()
+        if len(needle) < 2:
+            raise HTTPException(400, 'Введите не менее двух символов имени или ID')
+        with db.connection() as conn:
+            conn.create_function('casefold', 1, lambda text: (text or '').casefold(), deterministic=True)
+            conn.execute('BEGIN')
+            if not conn.execute('SELECT 1 FROM corporations WHERE id=?', (corp_id,)).fetchone():
+                raise HTTPException(404, 'Корпорация не найдена')
+            state = conn.execute("SELECT last_success,complete FROM sync_states WHERE corporation_id=? AND module='members'", (corp_id,)).fetchone()
+            complete = bool(state and state['last_success'] and state['complete'])
+            args = (needle, needle)
+            where = 'WHERE instr(casefold(c.name),?)>0 OR instr(CAST(c.id AS TEXT),?)>0'
+            total = conn.execute(f'SELECT COUNT(*) FROM characters c {where}', args).fetchone()[0]
+            rows = conn.execute(f'''SELECT c.id,c.name,c.corporation_id,c.corporation_name,
+                                   EXISTS(SELECT 1 FROM records r WHERE r.corporation_id=? AND r.module='members'
+                                          AND r.record_id=CAST(c.id AS TEXT)) AS found
+                                   FROM characters c {where} ORDER BY c.name COLLATE NOCASE,c.id LIMIT ? OFFSET ?''',
+                                (corp_id, *args, limit, offset)).fetchall()
+        # Session/MFA can have been revoked while the local search was running.
+        require_admin(get_principal(request))
+        items = [{'id': row['id'], 'name': row['name'], 'corporation_id': row['corporation_id'],
+                  'corporation_name': row['corporation_name'],
+                  'roster_status': ('present' if row['found'] else 'absent') if complete else 'unknown'} for row in rows]
+        return {'items': pilots.browser_numbers(items), 'total': total, 'offset': offset,
+                'snapshot_at': state['last_success'] if state else None, 'snapshot_complete': complete}
 
     @app.get('/api/admin/users')
     def users(request: Request):
